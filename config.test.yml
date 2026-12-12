@@ -1,0 +1,8 @@
+article: "Gry casino"
+geo: "Poland"
+language: "pl"
+num_results: 30
+clusters:
+  - id: test
+    queries:
+      - text: "gry casino"

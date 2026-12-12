@@ -43,16 +43,16 @@
 
 ## Phase 2: SERP flow
 
-### Task 3: Query SerpApi and normalize per-query results
+### Task 3: Query SerpApi and normalize per-query results — DONE
 
 **Description:** Add the SerpApi adapter and transform each query response into JSON records preserving cluster/query identity, geo/language, result positions, URLs, and available source fields.
 
 **Acceptance criteria:**
-- [ ] Makes exactly one SerpApi call per configured query, with no automatic retries.
-- [ ] Preserves required provenance and source fields in the output representation.
-- [ ] Counts actual SerpApi calls.
+- [x] Makes exactly one SerpApi call per configured query, with no automatic retries.
+- [x] Preserves required provenance and source fields in the output representation.
+- [x] Counts actual SerpApi calls.
 
-**Verification:** Run adapter/normalization tests with a fake client using `uv run pytest tests/test_serp.py`.
+**Verification:** Passed fake-client and error/no-retry tests via `uv run pytest tests/test_serp.py -q`.
 
 **Dependencies:** Task 2.
 
@@ -60,16 +60,16 @@
 
 **Estimated scope:** Small (4 files).
 
-### Task 4: Write report output safely and handle errors
+### Task 4: Write report output safely and handle errors — DONE
 
 **Description:** Implement JSON serialization, default safe report naming, output directory replacement, CLI orchestration, and clear nonzero error exits.
 
 **Acceptance criteria:**
-- [ ] Writes UTF-8 JSON with Unicode preserved and includes actual API call count.
-- [ ] Uses the configured output or `reports/<safe-first-query>/`; overwrites existing report contents without prompting.
-- [ ] Missing key, invalid config, and SerpApi errors produce understandable stderr messages and nonzero exit; API errors are not retried.
+- [x] Writes UTF-8 JSON with Unicode preserved and includes actual API call count.
+- [x] Uses the configured output or `reports/<safe-first-query>/`; replaces owned report folders without prompting.
+- [x] Missing key, invalid config, and SerpApi errors produce understandable stderr messages and nonzero exit; API errors are not retried.
 
-**Verification:** Run `uv run pytest tests/test_output.py tests/test_cli.py` and an end-to-end CLI test with a fake client.
+**Verification:** Passed full offline suite via `uv run pytest -q` (18 tests), including CLI tests with a fake client. One live SerpApi attempt returned `Invalid API key`.
 
 **Dependencies:** Tasks 2 and 3.
 
@@ -84,16 +84,16 @@
 
 ## Phase 3: Usability
 
-### Task 5: Document configuration, environment, commands, and SERP artifact
+### Task 5: Document configuration, environment, commands, and SERP artifact — DONE
 
 **Description:** Add concise usage documentation matching the implemented CLI and output contract.
 
 **Acceptance criteria:**
-- [ ] Documents `uv` setup, `SERPAPI_API_KEY`, YAML example, CLI flags and precedence.
-- [ ] Describes output location, overwrite behavior, request count, and failure behavior.
-- [ ] Examples are consistent with `--help` and tests.
+- [x] Documents `uv` setup, `SERPAPI_API_KEY`, YAML example, CLI flags and precedence.
+- [x] Describes output location, overwrite behavior, request count, and failure behavior.
+- [x] Examples are consistent with `--help` and tests.
 
-**Verification:** Manually check commands/examples against CLI help and run `uv run pytest`.
+**Verification:** Checked examples against CLI help and passed `uv run pytest -q`.
 
 **Dependencies:** Task 4.
 

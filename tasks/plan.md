@@ -18,30 +18,30 @@ Set up the Python project with `uv`, implement the SERP-only CLI and YAML contra
 ## Task List
 
 ### Phase 1: Foundation
-- [ ] Task 1: Initialize the `uv` Python package and CLI entry points.
-- [ ] Task 2: Define and validate the SERP YAML configuration and CLI overrides.
+- [x] Task 1: Initialize the `uv` Python package and CLI entry points.
+- [x] Task 2: Define and validate the SERP YAML configuration and CLI overrides.
 
 ### Checkpoint: Foundation
-- [ ] `uv run pytest` passes.
-- [ ] `uv run python -m bref serp --help` works without API credentials.
-- [ ] Review the configuration example and precedence behavior.
+- [x] `uv run pytest` passes.
+- [x] `uv run python -m bref serp --help` works without API credentials.
+- [x] Configuration example and precedence behavior implemented and covered by tests.
 
 ### Phase 2: SERP flow
-- [ ] Task 3: Query SerpApi and normalize per-query results into the agreed artifact shape.
-- [ ] Task 4: Write report output safely and handle errors with clear CLI messages.
+- [x] Task 3: Query SerpApi and normalize per-query results into the agreed artifact shape.
+- [x] Task 4: Write report output safely and handle errors with clear CLI messages.
 
 ### Checkpoint: SERP flow
-- [ ] Tests cover multi-cluster queries, one call per query, API errors/no retries, report overwrite, and request count.
-- [ ] End-to-end CLI path works with a fake client and no network access.
-- [ ] Review generated JSON contract before proceeding.
+- [x] Tests cover multi-cluster queries, one call per query, API errors/no retries, report overwrite, and request count.
+- [x] End-to-end CLI path works with a fake client and no network access.
+- [ ] Live SerpApi test pending valid API credentials; the configured key was rejected as invalid.
 
 ### Phase 3: Usability
-- [ ] Task 5: Document configuration, environment setup, commands, and SERP artifact.
+- [x] Task 5: Document configuration, environment setup, commands, and SERP artifact.
 
 ### Checkpoint: Complete
-- [ ] All spec success criteria are met.
-- [ ] `uv run pytest` and `uv run python -m bref serp --help` pass.
-- [ ] SERP module is ready for human review; do not begin `fetch` until SERP is accepted.
+- [x] Offline SERP implementation criteria are met.
+- [x] `uv run pytest` and `uv run python -m bref serp --help` pass.
+- [ ] Live SerpApi access is confirmed and the successful JSON artifact is reviewed before starting `fetch`.
 
 ## Risks and Mitigations
 

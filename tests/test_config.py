@@ -1,3 +1,4 @@
+from pathlib import Path
 import warnings
 
 import pytest
@@ -54,6 +55,28 @@ clusters:
     assert config.queries[0].num_results == 20
     assert len(caught) == 2
     assert all("config" in str(item.message).lower() for item in caught)
+
+
+def test_matching_output_path_does_not_warn(tmp_path):
+    config_path = tmp_path / "config.yml"
+    config_path.write_text(
+        """\
+article: Coffee
+output: reports/test
+clusters:
+  - id: guide
+    queries:
+      - text: espresso
+""",
+        encoding="utf-8",
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        config = load_config(config_path, {"output": Path("reports/test")})
+
+    assert config.output == Path("reports/test")
+    assert caught == []
 
 
 def test_query_level_config_wins_over_cli_and_warns(tmp_path):

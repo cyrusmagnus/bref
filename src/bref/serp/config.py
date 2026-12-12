@@ -81,7 +81,10 @@ def _setting(
     configured = config.get(config_key)
     cli_value = overrides.get(cli_key)
     if configured is not None:
-        if cli_value is not None and cli_value != configured:
+        values_match = cli_value == configured
+        if config_key == "output" and cli_value is not None:
+            values_match = Path(str(cli_value)) == Path(str(configured))
+        if cli_value is not None and not values_match:
             warnings.warn(
                 f"Ignoring --{cli_key}={cli_value!r}; configuration sets {config_key}={configured!r}.",
                 stacklevel=2,
