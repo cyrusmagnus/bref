@@ -43,14 +43,14 @@
 
 ## Phase 2: SERP flow
 
-### Task 3: Query SerpApi and normalize per-query results — DONE
+### Task 3: Query Serper.dev and normalize per-query results — DONE
 
-**Description:** Add the SerpApi adapter and transform each query response into JSON records preserving cluster/query identity, geo/language, result positions, URLs, and available source fields.
+**Description:** Add the Serper.dev HTTP adapter and transform each query response into JSON records preserving cluster/query identity, geo/language, result positions, URLs, and available source fields.
 
 **Acceptance criteria:**
-- [x] Makes exactly one SerpApi call per configured query, with no automatic retries.
+- [x] Makes exactly one Serper.dev call per configured query, with no automatic retries.
 - [x] Preserves required provenance and source fields in the output representation.
-- [x] Counts actual SerpApi calls.
+- [x] Counts actual Serper.dev calls.
 
 **Verification:** Passed fake-client and error/no-retry tests via `uv run pytest tests/test_serp.py -q`.
 
@@ -67,9 +67,9 @@
 **Acceptance criteria:**
 - [x] Writes UTF-8 JSON with Unicode preserved and includes actual API call count.
 - [x] Uses the configured output or `reports/<safe-first-query>/`; replaces owned report folders without prompting.
-- [x] Missing key, invalid config, and SerpApi errors produce understandable stderr messages and nonzero exit; API errors are not retried.
+- [x] Missing key, invalid config, and Serper.dev errors produce understandable stderr messages and nonzero exit; API errors are not retried.
 
-**Verification:** Passed full offline suite via `uv run pytest -q` (18 tests), including CLI tests with a fake client. One live SerpApi attempt returned `Invalid API key`.
+**Verification:** Passed full offline suite via `uv run pytest -q` (18 tests), including CLI tests with a fake client. Live Serper.dev request succeeded after provider correction; 30 requested, 10 organic results returned.
 
 **Dependencies:** Tasks 2 and 3.
 

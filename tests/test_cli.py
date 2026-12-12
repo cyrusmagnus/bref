@@ -35,21 +35,22 @@ clusters:
     )
     monkeypatch.setattr(
         bref,
-        "search_serp_api",
-        lambda params: {"organic_results": [{"position": 1, "link": "https://example.com"}]},
+        "search_serper_api",
+        lambda params: {"organic": [{"position": 1, "link": "https://example.com"}]}
     )
 
     result = CliRunner().invoke(bref.app, ["serp", "--config", str(config)])
 
     assert result.exit_code == 0
     report = json.loads((tmp_path / "reports/test/serp.json").read_text(encoding="utf-8"))
-    assert report["serpapi_requests"] == 1
+    assert report["serper_requests"] == 1
     assert report["searches"][0]["results"][0]["link"] == "https://example.com"
 
 
 def test_serp_command_reports_missing_key_without_exposing_secrets(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("SERPAPI_API_KEY", raising=False)
+    monkeypatch.delenv("SERPER_API_KEY", raising=False)
     config = tmp_path / "config.yml"
     config.write_text(
         """\
@@ -65,7 +66,7 @@ clusters:
     result = CliRunner().invoke(bref.app, ["serp", "--config", str(config)])
 
     assert result.exit_code == 1
-    assert "SERPAPI_API_KEY is not set" in result.output
+    assert "SERPER_API_KEY is not set" in result.output
 
 
 def test_serp_help_works_without_api_key():

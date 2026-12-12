@@ -2,30 +2,22 @@
 
 ## Setup
 
-Install the project environment and dependencies:
-
-```powershell
-uv sync
-```
-
-Set `SERPAPI_API_KEY` in the process environment or in a private `.env` file. Do not commit the key. To load `.env` for one run:
+Install dependencies with `uv sync`. Set a Serper.dev key in `SERPER_API_KEY`; `SERPAPI_API_KEY` is also accepted as a compatibility fallback. Keep `.env` private and uncommitted. To load it for one command:
 
 ```powershell
 uv run --env-file .env python -m bref serp --config config.test.yml
 ```
 
-The command sends one request to SerpApi per configured query. It does not retry failed requests. On success, the JSON artifact is written to the configured output directory or `reports/<safe-first-query>/serp.json`.
+The CLI sends one HTTPS POST to Serper.dev per configured query, with the key in `X-API-KEY` and query parameters in the JSON body. There are no automatic retries.
 
 ## Configuration
 
-See `config.example.yml` for a multi-query example. `config.test.yml` is a one-query sample for `gry casino` with Poland geography, Polish language, and 30 results.
-
-Configuration fields override conflicting CLI options and emit a warning. CLI values fill only settings omitted from YAML:
+`config.test.yml` requests `gry casino` for Poland (`geo: pl`, Google `gl` parameter), Polish (`language: pl`), with 30 results. `config.example.yml` shows multiple clusters and queries.
 
 ```powershell
-uv run python -m bref serp --config config.test.yml --location Poland --hl pl --num 30
+uv run python -m bref serp --config config.test.yml --location pl --hl pl --num 30
 ```
 
-The artifact includes the article name, actual SerpApi request count, and one entry per query with its cluster, query, location, language, requested result count, and the raw organic result objects.
+YAML values win over conflicting CLI flags and emit a warning. CLI values fill only settings omitted from YAML. `geo`/`--location` is a Google country code, while `language`/`--hl` is a language code.
 
-If a request fails, the command exits nonzero and does not write a partial report. Existing generated report folders are replaced on a successful run. For safety, an existing folder is replaced only if it has Bref's report ownership marker; unrelated folders are left untouched.
+On success, the CLI writes `serp.json` to the configured report folder or `reports/<safe-first-query>/`. It includes the article, actual request count (`serper_requests`), and each query's cluster, query, geo/language, requested count, and raw organic result objects. A failed request exits nonzero and does not produce a partial report. Existing generated reports are replaced only when the folder has Bref's ownership marker; unrelated folders are left untouched.

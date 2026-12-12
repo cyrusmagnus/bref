@@ -9,21 +9,20 @@ def run_searches(config: SerpConfig, search: SearchFunction) -> dict[str, object
     searches = []
     for query in config.queries:
         params: dict[str, object] = {
-            "engine": "google",
             "q": query.text,
             "num": query.num_results,
         }
         if query.geo:
-            params["location"] = query.geo
+            params["gl"] = query.geo
         if query.language:
             params["hl"] = query.language
 
         response = search(params)
         if not isinstance(response, dict):
-            raise RuntimeError("SerpApi request failed: invalid response.")
+            raise RuntimeError("Serper.dev request failed: invalid response.")
         if response.get("error"):
-            raise RuntimeError(f"SerpApi request failed: {response['error']}")
-        results = response.get("organic_results", [])
+            raise RuntimeError(f"Serper.dev request failed: {response['error']}")
+        results = response.get("organic", [])
         if not isinstance(results, list):
             results = []
         searches.append(
@@ -39,6 +38,6 @@ def run_searches(config: SerpConfig, search: SearchFunction) -> dict[str, object
 
     return {
         "article": config.article,
-        "serpapi_requests": len(searches),
+        "serper_requests": len(searches),
         "searches": searches,
     }

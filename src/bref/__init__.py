@@ -3,7 +3,7 @@ from pathlib import Path
 import typer
 import yaml
 
-from bref.serp.client import search_serp_api
+from bref.serp.client import search_serper_api
 from bref.serp.config import load_config
 from bref.serp.output import write_report
 from bref.serp.runner import run_searches
@@ -27,12 +27,12 @@ def serp(
     """Fetch Google SERP results."""
     try:
         settings = load_config(config, {"output": output, "location": location, "hl": hl, "num": num})
-        report = run_searches(settings, search_serp_api)
+        report = run_searches(settings, search_serper_api)
         report_path = write_report(settings, report, Path.cwd())
     except (OSError, RuntimeError, ValueError, yaml.YAMLError) as error:
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(1) from None
-    typer.echo(f"Saved {report['serpapi_requests']} SerpApi request(s) to {report_path / 'serp.json'}.")
+    typer.echo(f"Saved {report['serper_requests']} Serper.dev request(s) to {report_path / 'serp.json'}.")
 
 
 def main() -> None:

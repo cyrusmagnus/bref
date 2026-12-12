@@ -1,20 +1,33 @@
+import json
 import os
 from collections.abc import Mapping
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
-from serpapi import GoogleSearch
+_ENDPOINT = "https://google.serper.dev/search"
 
 
-def search_serp_api(params: Mapping[str, object]) -> dict[str, object]:
-    api_key = os.environ.get("SERPAPI_API_KEY")
+def search_serper_api(params: Mapping[str, object]) -> dict[str, object]:
+    api_key = os.environ.get("SERPER_API_KEY") or os.environ.get("SERPAPI_API_KEY")
     if not api_key:
-        raise RuntimeError("SERPAPI_API_KEY is not set.")
+        raise RuntimeError("SERPER_API_KEY is not set.")
 
+    request = Request(
+        _ENDPOINT,
+        data=json.dumps(dict(params)).encode("utf-8"),
+        headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
+        method="POST",
+    )
     try:
-        response = GoogleSearch({**params, "api_key": api_key}).get_dict()
-    except Exception:
-        raise RuntimeError("SerpApi request failed. Check connectivity and API configuration.") from None
-    if not isinstance(response, dict):
-        raise RuntimeError("SerpApi request failed: invalid response.")
-    if response.get("error"):
-        raise RuntimeError(f"SerpApi request failed: {response['error']}")
-    return response
+        with urlopen(request, timeout=30) as response:
+            data = json.loads(response.read())
+    except HTTPError as error:
+        raise RuntimeError(f"Serper.dev request failed: HTTP {error.code}.") from None
+    except (URLError, TimeoutError, OSError):
+        raise RuntimeError("Serper.dev request failed. Check connectivity.") from None
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise RuntimeError("Serper.dev returned an invalid JSON response.") from None
+
+    if not isinstance(data, dict):
+        raise RuntimeError("Serper.dev returned an invalid response.")
+    return data

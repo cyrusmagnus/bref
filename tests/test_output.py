@@ -20,11 +20,11 @@ clusters:
     )
     config = load_config(config_path)
 
-    report_path = write_report(config, {"serpapi_requests": 1}, tmp_path)
+    report_path = write_report(config, {"serper_requests": 1}, tmp_path)
 
     assert report_path == tmp_path / "reports" / "best-espresso"
     assert json.loads((report_path / "serp.json").read_text(encoding="utf-8")) == {
-        "serpapi_requests": 1
+        "serper_requests": 1
     }
 
 

@@ -1,5 +1,5 @@
 article: "Choosing a home espresso machine"
-geo: "United States"
+geo: "us"
 language: "en"
 num_results: 30
 # output: reports/espresso-machine
@@ -8,5 +8,5 @@ clusters:
     queries:
       - text: "best home espresso machine"
       - text: "espresso machine buying guide"
-        geo: "Canada"
+        geo: "ca"
         language: "en"
