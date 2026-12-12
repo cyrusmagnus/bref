@@ -26,6 +26,7 @@ def test_serp_command_runs_with_injected_search_client(tmp_path, monkeypatch):
         """\
 article: Coffee
 output: reports/test
+num_results: 1
 clusters:
   - id: buying
     queries:

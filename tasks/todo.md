@@ -45,14 +45,14 @@
 
 ### Task 3: Query Serper.dev and normalize per-query results — DONE
 
-**Description:** Add the Serper.dev HTTP adapter and transform each query response into JSON records preserving cluster/query identity, geo/language, result positions, URLs, and available source fields.
+**Description:** Add the Serper.dev HTTP adapter and paginate each query, preserving query identity, geo/language, page data, result positions, URLs, and available source fields.
 
 **Acceptance criteria:**
-- [x] Makes exactly one Serper.dev call per configured query, with no automatic retries.
+- [x] Requests pages covering the target rank range (`ceil(num_results/10)`); no automatic retries.
 - [x] Preserves required provenance and source fields in the output representation.
 - [x] Counts actual Serper.dev calls.
 
-**Verification:** Passed fake-client and error/no-retry tests via `uv run pytest tests/test_serp.py -q`.
+**Verification:** Passed pagination and error/no-retry tests via `uv run pytest tests/test_serp.py -q`; live query requested the first 30 positions across 3 pages; Serper.dev returned 23 organic rows, including only 3 on page 2.
 
 **Dependencies:** Task 2.
 
@@ -69,7 +69,7 @@
 - [x] Uses the configured output or `reports/<safe-first-query>/`; replaces owned report folders without prompting.
 - [x] Missing key, invalid config, and Serper.dev errors produce understandable stderr messages and nonzero exit; API errors are not retried.
 
-**Verification:** Passed full offline suite via `uv run pytest -q` (18 tests), including CLI tests with a fake client. Live Serper.dev request succeeded after provider correction; 30 requested, 10 organic results returned.
+**Verification:** Passed full offline suite via `uv run pytest -q` (18 tests), including CLI tests with a fake client. Live Serper.dev pagination returned 23 organic rows across 3 pages for the first 30 positions; page 2 returned only 3 rows.
 
 **Dependencies:** Tasks 2 and 3.
 

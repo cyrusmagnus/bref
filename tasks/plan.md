@@ -5,7 +5,7 @@ Capability order: `serp` → `fetch` → `analyze` (`spec/capability-map.md`). T
 
 ## Overview
 
-Set up the Python project with `uv`, implement the SERP-only CLI and YAML contract, query Serper.dev once per configured search query, and write a reproducible JSON artifact/report. The API client will be replaceable in tests so verification does not require network access or credentials.
+Set up the Python project with `uv`, implement the SERP-only CLI and YAML contract, query Serper.dev through pages covering the requested rank range, and write a reproducible JSON artifact/report. The API client will be replaceable in tests so verification does not require network access or credentials.
 
 ## Architecture Decisions
 
@@ -13,7 +13,7 @@ Set up the Python project with `uv`, implement the SERP-only CLI and YAML contra
 - Keep configuration validation, Serper.dev interaction, and JSON/output handling separate so each can be tested independently.
 - Inject or wrap the Serper.dev HTTP client behind a narrow boundary; unit/integration tests use a fake client.
 - The configuration takes precedence over conflicting CLI values and emits warnings, as required by the approved spec.
-- No retries for Serper.dev; one service call per configured query.
+- No retries for Serper.dev; page requests cover `ceil(num_results/10)` pages; these are pagination, not retries.
 
 ## Task List
 
@@ -31,9 +31,9 @@ Set up the Python project with `uv`, implement the SERP-only CLI and YAML contra
 - [x] Task 4: Write report output safely and handle errors with clear CLI messages.
 
 ### Checkpoint: SERP flow
-- [x] Tests cover multi-cluster queries, one call per query, API errors/no retries, report overwrite, and request count.
+- [x] Tests cover multi-cluster queries, pagination, API errors/no retries, report overwrite, and request count.
 - [x] End-to-end CLI path works with a fake client and no network access.
-- [x] Live Serper.dev test: key authenticated successfully; `num: 30` was requested, 10 organic results were returned.
+- [x] Live Serper.dev test: key authenticated; requested the first 30 positions across 3 page requests; Serper.dev returned 23 organic rows, leaving gaps in page 2.
 
 ### Phase 3: Usability
 - [x] Task 5: Document configuration, environment setup, commands, and SERP artifact.
@@ -41,7 +41,7 @@ Set up the Python project with `uv`, implement the SERP-only CLI and YAML contra
 ### Checkpoint: Complete
 - [x] Offline SERP implementation criteria are met.
 - [x] `uv run pytest` and `uv run python -m bref serp --help` pass.
-- [x] Live Serper.dev access and saved JSON artifact are confirmed; 10 results were returned for a request of 30.
+- [x] Live Serper.dev access and saved JSON artifact are confirmed; 23 organic rows were returned across 3 pages for the first 30 positions; page 2 contained only 3 rows.
 
 ## Risks and Mitigations
 
