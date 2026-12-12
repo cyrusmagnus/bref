@@ -19,16 +19,16 @@
 
 **Estimated scope:** Medium (5 files).
 
-### Task 2: Define and validate the SERP YAML configuration and CLI overrides
+### Task 2: Define and validate the SERP YAML configuration and CLI overrides — DONE
 
 **Description:** Implement the config model/parser, request-level geo/language inheritance, default result count, CLI options and YAML-wins conflict warnings.
 
 **Acceptance criteria:**
-- [ ] Validates article, clusters, query text and optional settings before any API call.
-- [ ] Applies global defaults and per-query overrides; defaults to 30 results.
-- [ ] When CLI conflicts with YAML, YAML wins and a warning is emitted.
+- [x] Validates article, clusters, query text and optional settings before any API call.
+- [x] Applies global defaults and per-query overrides; defaults to 30 results.
+- [x] When CLI conflicts with YAML, YAML wins and a warning is emitted.
 
-**Verification:** Run focused config tests via `uv run pytest tests/test_config.py`.
+**Verification:** Passed `uv run pytest tests/test_config.py tests/test_cli.py -q`.
 
 **Dependencies:** Task 1.
 
