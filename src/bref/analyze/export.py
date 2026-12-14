@@ -197,7 +197,7 @@ def export_analysis(
         for row in artifact_rows:
             row["storage_path"] = (generation_path / row["filename"]).as_posix()
         manifest = {
-            "schema_version": 8,
+            "schema_version": 9,
             "generation_id": generation_id,
             "generation_path": generation_path.as_posix(),
             "source_manifest": source_manifest_name,

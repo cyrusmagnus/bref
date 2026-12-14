@@ -194,7 +194,7 @@ def test_exports_ordered_page_structure_language_facts_and_corpus(tmp_path):
     assert indexed_page["page_id"] == "page-one"
     assert (output / "statistics" / "keyness.jsonl").read_text(encoding="utf-8") == ""
     assert manifest["page_count"] == 2
-    assert manifest["schema_version"] == 8
+    assert manifest["schema_version"] == 9
     artifact_counts = {row["filename"]: row["record_count"] for row in manifest["artifacts"]}
     assert artifact_counts == {
         "pages.jsonl": 2,
@@ -216,9 +216,12 @@ def test_exports_ordered_page_structure_language_facts_and_corpus(tmp_path):
         "research/page_index.json": 1,
         f"research/pages/{hashlib.sha256(b'page-one').hexdigest()[:16]}.md": 1,
         f"research/pages/{hashlib.sha256(b'page-two').hexdigest()[:16]}.md": 1,
-        "research/evidence/commercial.jsonl": 1,
+        "research/evidence/commercial.jsonl": 2,
         "research/evidence/authorship.jsonl": 0,
         "research/evidence/geo-aeo.jsonl": 0,
+        "research/evidence/international-seo.jsonl": 0,
+        f"research/structured_pages/{hashlib.sha256(b'page-one').hexdigest()[:16]}.md": 1,
+        f"research/structured_pages/{hashlib.sha256(b'page-two').hexdigest()[:16]}.md": 1,
     }
     research_summary = json.loads((output / "research" / "summary.json").read_text(encoding="utf-8"))
     overview = (output / "research" / "overview.md").read_text(encoding="utf-8")

@@ -1,3 +1,5 @@
+from itertools import pairwise
+
 import pytest
 
 from bref.analyze.document import build_document
@@ -20,6 +22,28 @@ def _page(page_id, html, *, status="success", language="pl", error=None, sources
         fetch_error=error,
         ingest_error=None,
     )
+
+
+def test_align_tokens_skips_unmatched_form_and_preserves_later_source_coordinates():
+    from bref.analyze.language import _align_tokens
+
+    text = "alpha beta gamma"
+
+    aligned = _align_tokens(text, ["alpha", "unexpected", "gamma"])
+
+    assert aligned == [("alpha", 0, 5), ("gamma", 11, 16)]
+    assert all(text[start:end] == form for form, start, end in aligned)
+
+
+def test_align_tokens_preserves_monotonic_repeated_and_combining_source_spans():
+    from bref.analyze.language import _align_tokens
+
+    text = "cafe\u0301 café cafe\u0301"
+
+    aligned = _align_tokens(text, ["café", "café", "café"])
+
+    assert [text[start:end] for _, start, end in aligned] == ["cafe\u0301", "café", "cafe\u0301"]
+    assert all(left[2] <= right[1] for left, right in pairwise(aligned))
 
 
 def test_kwic_returns_every_surface_and_lemma_occurrence_with_source_context():
@@ -495,6 +519,15 @@ def test_ngram_size_is_configurable_up_to_five():
 
     assert any(item.n == 5 and item.term == "one two three four five" for item in default_result.ngram_frequencies)
     assert all(item.n <= 2 for item in two_gram_result.ngram_frequencies)
+
+
+@pytest.mark.parametrize("text", ["1.5 product version", "8.3 release", "3.14 pi", "1С 8.3", "ISO 14001"])
+def test_decimal_and_version_periods_do_not_split_ngrams(text):
+    page = _page("decimal-periods", f"<html lang='en'><body><p>{text}</p></body></html>", language="en")
+
+    result = analyze_language([page], [extract_structure(page)])[0]
+
+    assert len({token.sentence_order for token in result.tokens}) == 1
 
 
 def test_ngrams_do_not_cross_sentence_boundaries():

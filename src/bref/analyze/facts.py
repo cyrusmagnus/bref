@@ -326,9 +326,12 @@ def _normalized_fact_value(
 
 
 def _currency_code(value: str) -> str | None:
-    codes = re.findall(r"\b(?:USD|EUR|GBP|JPY|RUB|UZS|UZB)\b", value, re.IGNORECASE)
-    if codes:
-        return {"UZB": "UZS"}.get(codes[0].upper(), codes[0].upper())
+    # ISO-4217 codes accepted only in a candidate that already contains a number.
+    iso_codes = frozenset(re.findall(r"[A-Z]{3}", "AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOB BRL BSD BTN BWP BYN BZD CAD CDF CHF CLP CNY COP CRC CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SLL SOS SRD SSP STN SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS UAH UGX USD UYU UZS VES VND VUV WST XAF XCD XOF XPF YER ZAR ZMW ZWL"))
+    codes = re.findall(r"\b[A-Z]{3}\b", value.upper()) if re.search(r"\d", value) else []
+    recognized = next((code for code in codes if code in iso_codes), None)
+    if recognized:
+        return recognized
     if re.search(r"\b(?:so['’]?m|сум(?:а|ов)?)\b", value, re.IGNORECASE):
         return "UZS"
     if re.search(r"\bевро\b", value, re.IGNORECASE):
@@ -339,7 +342,7 @@ def _currency_code(value: str) -> str | None:
 
 
 def _currency_symbol(value: str) -> str | None:
-    for symbol, code in (("€", "EUR"), ("£", "GBP"), ("₽", "RUB")):
+    for symbol, code in (("€", "EUR"), ("£", "GBP"), ("₽", "RUB"), ("₸", "KZT"), ("₹", "INR"), ("₩", "KRW"), ("₺", "TRY"), ("د.إ", "AED"), ("﷼", "SAR"), ("₫", "VND")):
         if symbol in value:
             return code
     return None
@@ -368,7 +371,8 @@ def _canonical_unit(value: str) -> str | None:
 
 
 def _normalize_number(raw_value: str) -> tuple[str | None, bool]:
-    value = raw_value.replace(" ", "").replace("\u00a0", "").replace("\u202f", "")
+    value = raw_value.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
+    value = value.replace(" ", "").replace("\u00a0", "").replace("\u202f", "").replace("٬", ",").replace("٫", ".")
     comma, period = value.rfind(","), value.rfind(".")
     ambiguous = False
     if comma >= 0 and period >= 0:

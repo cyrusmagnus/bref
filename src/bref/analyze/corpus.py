@@ -278,6 +278,10 @@ def analyze_corpus(
             else "partial",
         ),
         ("lexical_statistics", lexical_status),
+        ("corpus_definitions", _result_status(languages, corpus_definitions)),
+        ("scoped_term_statistics", _result_status(languages, scoped_term_statistics)),
+        ("section_relevance", _result_status(languages, section_relevance)),
+        ("cooccurrences", _result_status(languages, cooccurrences)),
         ("collocations", lexical_status),
         ("keyness", lexical_status),
         ("query_relevance", lexical_status),
@@ -384,25 +388,39 @@ def _cooccurrences(languages: Sequence[LanguagePage]):
         if page.tokens is None:
             continue
         language = page.language_code or "undetermined"
-        grouped: dict[tuple[str, int | None, int, int | None], list[TokenOccurrence]] = {}
+        units: dict[tuple[str, int | None, int | None, int | None], list[TokenOccurrence]] = {}
         for token in page.tokens:
-            grouped.setdefault(("sentence", token.section_order, token.block_order, token.sentence_order), []).append(token)
-            grouped.setdefault(("block", token.section_order, token.block_order, None), []).append(token)
-        for (scope, _, _, _), tokens in grouped.items():
+            for scope, section_order, block_order, sentence_order in (
+                ("sentence", token.section_order, token.block_order, token.sentence_order),
+                ("paragraph", token.section_order, token.block_order, None),
+                ("section", token.section_order, None, None),
+                ("document", None, None, None),
+            ):
+                units.setdefault((scope, section_order, block_order, sentence_order), []).append(token)
+        for (scope, _, _, _), tokens in units.items():
             tokens.sort(key=lambda token: token.order)
             terms = [(token.lemma or token.form).casefold() for token in tokens]
-            for left_index, left in enumerate(terms):
-                for distance in (1, 2):
-                    right_index = left_index + distance
-                    if right_index >= len(tokens):
-                        break
-                    right = terms[right_index]
-                    key = (language, scope, 2, left, right)
-                    frequencies[key] += 1
-                    page_counts.setdefault(key, Counter())[page.page_id] += 1
-                    for token in (tokens[left_index], tokens[right_index]):
-                        if token.section_id is not None:
-                            section_ids.setdefault(key, set()).add(token.section_id)
+            if scope == "sentence" or scope == "paragraph":
+                for left_index, left in enumerate(terms):
+                    for window in (1, 2, 5, 10):
+                        for right_index in range(left_index + 1, min(len(terms), left_index + window + 1)):
+                            right = terms[right_index]
+                            key = (language, "block" if scope == "paragraph" else scope, window, left, right)
+                            frequencies[key] += 1
+                            page_counts.setdefault(key, Counter())[page.page_id] += 1
+                            for token in (tokens[left_index], tokens[right_index]):
+                                if token.section_id is not None:
+                                    section_ids.setdefault(key, set()).add(token.section_id)
+            else:
+                unique = tuple(dict.fromkeys(terms))
+                for left_index, left in enumerate(unique):
+                    for right in unique[left_index + 1:]:
+                        key = (language, scope, 0, left, right)
+                        frequencies[key] += 1
+                        page_counts.setdefault(key, Counter())[page.page_id] += 1
+                        for token in tokens:
+                            if token.section_id is not None:
+                                section_ids.setdefault(key, set()).add(token.section_id)
     results = []
     for key in sorted(frequencies):
         language, scope, window, left, right = key
@@ -866,6 +884,12 @@ def _log_likelihood(a: int, b: int, c: int, d: int) -> float:
 
 def _query_key(source: SerpSource) -> tuple[str, str, str | None, str | None]:
     return source.cluster_id, source.query, source.geo, source.language
+
+
+def _result_status(pages, results):
+    if not any(page.tokens is not None for page in pages):
+        return "unavailable"
+    return "computed" if results else "no_observations"
 
 
 def _status(available: tuple[str, ...], page_ids: tuple[str, ...]) -> str:

@@ -197,9 +197,11 @@ def build_research_artifacts(
             for path, format_name, unit, primary_id, related_ids, method, limitations in (
                 ("pages.jsonl", "JSONL", "one page", "page_id", ("section_id", "fragment_id"), "Fetch provenance plus canonical visible text", "Extracted text is not raw HTML."),
                 ("research/pages/<stable-page-hash>.md", "Markdown", "one successful or failed page with a canonical document", "page_id", ("url", "final_url"), "Frontmatter plus a dynamically fenced verbatim canonical visible-text block", "The Markdown page body is extracted text, not source HTML; the frontmatter includes its SHA-256 and code-point length."),
+                ("research/structured_pages/<stable-page-hash>.md", "Markdown", "one canonical page with section and fragment references", "page_id", ("section_id", "fragment_id"), "Deterministic heading and fragment rendering from canonical document fragments", "A readable structural view; canonical text and manifest checksums remain authoritative."),
                 ("research/evidence/commercial.jsonl", "JSONL", "one observed commercial evidence item", "page_id + source_id", ("candidate_id",), "Raw price/currency/quantity/numeric candidate references", "Evidence only; values are not normalized or verified."),
                 ("research/evidence/authorship.jsonl", "JSONL", "one authorship-related metadata or structured-data observation", "page_id + source_id", ("source_artifact",), "Observed author metadata and raw structured data", "Presence does not verify authorship."),
-                ("research/evidence/geo-aeo.jsonl", "JSONL", "one GEO/AEO-related structured-data or language observation", "page_id + source_id", ("source_artifact",), "Observed hreflang and FAQ/Q&A/HowTo structured data", "No GEO/AEO quality score or recommendation is inferred."),
+                ("research/evidence/geo-aeo.jsonl", "JSONL", "one GEO/AEO-related structured-data observation", "page_id + source_id", ("source_artifact",), "Observed FAQ/Q&A/HowTo structured data", "Hreflang is represented separately as international SEO metadata; no quality score is inferred."),
+                ("research/evidence/international-seo.jsonl", "JSONL", "one international SEO observation", "page_id + source_id", ("source_artifact",), "Observed hreflang metadata", "Hreflang is not evidence of generative-search optimization."),
                 ("sections.jsonl", "JSONL", "one heading section or optional unheaded section", "section_id", ("page_id", "fragment_id"), "Heading order and text offsets into pages.full_text", "A null section order identifies unheaded content."),
                 ("fragments.jsonl", "JSONL", "one structural or atomic text fragment", "fragment_id", ("page_id", "section_id", "child_fragment_ids"), "Canonical source spans with atomic/container roles", "Only atomic fragments form the non-overlapping text cover; structural containers may overlap descendants."),
                 ("language.jsonl", "JSONL", "one page", "page_id", ("section_id", "fragment_id", "query_id", "occurrence_id"), "Local language/lexical analysis with normalized-section and canonical document spans", "Token section offsets remain normalized-local; document offsets are Unicode code points. Chinese/Japanese/Korean/Thai use dedicated local segmenters; other unspaced scripts may use a labeled grapheme fallback. Lemmatization depends on Simplemma coverage."),
@@ -231,15 +233,17 @@ def build_research_artifacts(
         "research/evidence/commercial.jsonl": evidence["commercial"],
         "research/evidence/authorship.jsonl": evidence["authorship"],
         "research/evidence/geo-aeo.jsonl": evidence["geo-aeo"],
+        "research/evidence/international-seo.jsonl": evidence["international-seo"],
         **_page_markdown_artifacts(structures, documents_by_id, languages_by_id),
     }
 
 
 def _evidence_views(structures, facts):
     fact_rows = {page.page_id: page for page in facts}
-    evidence = {"commercial": [], "authorship": [], "geo-aeo": []}
+    evidence = {"commercial": [], "authorship": [], "geo-aeo": [], "international-seo": []}
     commercial_kinds = {"numeric", "price", "currency", "quantity"}
     geo_types = {"FAQPage", "QAPage", "HowTo"}
+    commercial_types = {"Product", "Offer", "Service", "Review", "AggregateRating", "LocalBusiness"}
     for page in structures:
         for candidate in fact_rows[page.page_id].candidates:
             if candidate.kind in commercial_kinds:
@@ -263,7 +267,7 @@ def _evidence_views(structures, facts):
                     "raw_value": item.value,
                 })
             if item.name == "hreflang":
-                evidence["geo-aeo"].append({
+                evidence["international-seo"].append({
                     "page_id": page.page_id,
                     "source_id": f"{page.page_id}:metadata:{item.order}",
                     "source_artifact": "structure.jsonl:metadata",
@@ -271,6 +275,39 @@ def _evidence_views(structures, facts):
                     "raw_value": item.value,
                     "resolved_value": item.resolved_value,
                 })
+        for control in page.controls:
+            evidence["commercial"].append({
+                "page_id": page.page_id,
+                "source_id": control.control_id or f"{page.page_id}:control:{len(evidence['commercial'])}",
+                "source_artifact": "structure.jsonl:controls",
+                "extraction_method": "canonical_control_observation",
+                "observation_type": "form_or_button",
+                "tag": control.tag,
+                "labels": control.labels,
+                "fragment_id": None,
+            })
+        for link in page.links:
+            if link.link_type in {"email", "phone", "tel"} or link.href.startswith(("mailto:", "tel:")):
+                evidence["commercial"].append({
+                    "page_id": page.page_id,
+                    "source_id": link.link_id or f"{page.page_id}:link:{len(evidence['commercial'])}",
+                    "source_artifact": "structure.jsonl:links",
+                    "extraction_method": "canonical_link_observation",
+                    "observation_type": "contact_link",
+                    "raw_value": link.href,
+                    "fragment_id": link.fragment_id,
+                    "section_id": link.section_id,
+                })
+        for table in page.tables:
+            evidence["commercial"].append({
+                "page_id": page.page_id,
+                "source_id": table.table_id,
+                "source_artifact": "structure.jsonl:tables",
+                "extraction_method": "canonical_table_observation",
+                "observation_type": "table_candidate",
+                "fragment_ids": table.fragment_ids,
+                "section_id": table.section_id,
+            })
         for item in page.structured_data:
             types = _structured_types(item.data)
             if types.intersection({"Person", "Organization"}) or _contains_key(item.data, "author"):
@@ -280,6 +317,16 @@ def _evidence_views(structures, facts):
                     "source_artifact": "structure.jsonl:structured_data",
                     "format": item.format,
                     "types": tuple(sorted(types)),
+                    "raw_value": item.data,
+                })
+            if types.intersection(commercial_types):
+                evidence["commercial"].append({
+                    "page_id": page.page_id,
+                    "source_id": f"{page.page_id}:structured:{item.order}",
+                    "source_artifact": "structure.jsonl:structured_data",
+                    "extraction_method": item.format,
+                    "observation_type": "commercial_schema",
+                    "types": tuple(sorted(types.intersection(commercial_types))),
                     "raw_value": item.data,
                 })
             if types.intersection(geo_types) or _contains_key(item.data, "speakable"):
@@ -342,6 +389,37 @@ def _page_markdown_artifacts(structures, documents_by_id, languages_by_id):
             f"{fence}text\n{text}\n{fence}\n"
         )
         artifacts[f"research/pages/{filename}"] = content
+
+        structured = [
+            "---",
+            f"page_id: {json.dumps(page.page_id, ensure_ascii=False)}",
+            f"url: {json.dumps(page.url, ensure_ascii=False)}",
+            f"language: {json.dumps(language.language_code, ensure_ascii=False)}",
+            "---",
+            "",
+        ]
+        if page.title:
+            structured.extend((f"# {page.title}", ""))
+        if page.meta_description:
+            structured.extend((f"Meta Description: {page.meta_description}", ""))
+        for section in sorted(document.sections, key=lambda item: (item.char_start, item.order or -1)):
+            if section.heading:
+                structured.extend(("#" * max(1, section.heading_level) + f" {section.heading}", ""))
+            fragments = sorted(
+                (fragment for fragment in document.fragments
+                 if fragment.section_id == section.section_id and fragment.is_atomic),
+                key=lambda fragment: (fragment.char_start, fragment.order),
+            )
+            for fragment in fragments:
+                if fragment.dom_tag.lower() in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+                    continue
+                if not fragment.text.strip():
+                    continue
+                structured.append(f"<!-- section_id={section.section_id} fragment_id={fragment.fragment_id} -->")
+                structured.append(fragment.text.strip())
+                structured.append("")
+        structured_filename = sha256(page.page_id.encode("utf-8")).hexdigest()[:16] + ".md"
+        artifacts[f"research/structured_pages/{structured_filename}"] = "\n".join(structured).rstrip() + "\n"
     return artifacts
 
 
@@ -419,6 +497,7 @@ def _keyphrase_artifacts(languages, documents, limit):
             )
             page_candidates = []
             unlinked_phrase_count = 0
+            unlinked_phrases = []
             scoped_phrases = []
             for scope, section_id, selected_tokens in scopes:
                 segments = {}
@@ -426,18 +505,16 @@ def _keyphrase_artifacts(languages, documents, limit):
                     segments.setdefault(
                         (token.section_order, token.block_order, token.sentence_order), []
                     ).append(token)
-                best_scores = {}
-                for segment in segments.values():
-                    segment_text = " ".join(token.form for token in segment)
-                    for phrase, score in extractor.extract_keywords(segment_text):
-                        clean_phrase = " ".join(phrase.split())
-                        if clean_phrase:
-                            best_scores[clean_phrase] = min(
-                                float(score), best_scores.get(clean_phrase, float("inf"))
-                            )
+                # Run YAKE once over the full scope. Sentence punctuation remains
+                # between tokenized segments to prevent synthetic cross-boundary phrases.
+                scope_text = ". ".join(
+                    " ".join(token.form for token in segment)
+                    for segment in segments.values()
+                )
                 scoped_phrases.extend(
-                    (scope, section_id, phrase, score)
-                    for phrase, score in sorted(best_scores.items(), key=lambda item: (item[1], item[0]))[:limit]
+                    (scope, section_id, " ".join(phrase.split()), float(score))
+                    for phrase, score in extractor.extract_keywords(scope_text)
+                    if phrase.strip()
                 )
             occurrences_by_phrase = find_kwic_many(
                 page,
@@ -463,6 +540,12 @@ def _keyphrase_artifacts(languages, documents, limit):
                     )
                 if not occurrences:
                     unlinked_phrase_count += 1
+                    unlinked_phrases.append({
+                        "scope": scope,
+                        "section_id": section_id if scope == "section" else None,
+                        "phrase": phrase,
+                        "reason": "no_exact_surface_occurrence",
+                    })
                     continue
                 identity = f"{page.page_id}:{scope}:{section_id or ''}:{phrase.casefold()}"
                 candidate_id = f"keyphrase:{sha256(identity.encode('utf-8')).hexdigest()[:20]}"
@@ -488,6 +571,7 @@ def _keyphrase_artifacts(languages, documents, limit):
                 "status": "computed",
                 "candidate_count": len(page_candidates),
                 "unlinked_phrase_count": unlinked_phrase_count,
+                "unlinked_phrases": unlinked_phrases,
                 "parameters": parameters,
                 "reason": None,
             })

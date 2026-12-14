@@ -1,4 +1,6 @@
+import re
 import unicodedata
+import warnings
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Sequence
@@ -685,17 +687,48 @@ def _tokenize_with_offsets(text: str, language_code: str | None) -> list[tuple[s
 
 
 def _align_tokens(text: str, forms: Sequence[str]) -> list[tuple[str, int, int]]:
-    cursor = 0
+    """Align forms monotonically; skip unalignable forms without losing later tokens.
+
+    Matching normalized forms is only a coordinate lookup: returned text is always
+    the exact source slice. Unalignable forms have no fabricated coordinates.
+    """
     aligned = []
+    cursor = 0
+    unmatched = 0
     for form in forms:
         if not form or form.isspace():
             continue
-        while cursor < len(text) and not text.startswith(form, cursor):
-            cursor += 1
-        if cursor < len(text):
-            end = cursor + len(form)
-            aligned.append((form, cursor, end))
-            cursor = end
+        match = -1
+        normalized = unicodedata.normalize("NFC", form).casefold()
+        for start in range(cursor, len(text)):
+            if text.startswith(form, start):
+                match = start
+                break
+            for end in range(start + 1, min(len(text), start + len(form) + 2) + 1):
+                candidate = unicodedata.normalize("NFC", text[start:end]).casefold()
+                if candidate == normalized:
+                    match = start
+                    form = text[start:end]
+                    break
+                if len(candidate) > len(normalized) + 1:
+                    break
+            if match >= 0:
+                break
+        if match < 0:
+            unmatched += 1
+            continue
+        end = match + len(form)
+        if aligned and match < aligned[-1][2]:
+            unmatched += 1
+            continue
+        aligned.append((text[match:end], match, end))
+        cursor = end
+    if unmatched:
+        warnings.warn(
+            f"Skipped {unmatched} tokenizer form(s) that could not be aligned to source text.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     return aligned
 
 
@@ -813,7 +846,7 @@ def _analyze_lexical(
                 block_order += 1
                 sentence_order = 0
                 next_boundary += 1
-            if any(character in ".!?。！？\n" for character in text[previous_end:start]):
+            if _has_sentence_boundary(text, previous_end, start):
                 sentence_order += 1
             cursor = start + len(form)
             previous_end = cursor
@@ -856,7 +889,7 @@ def _analyze_lexical(
                 source_context,
             ))
             if not has_alphanumeric:
-                if any(character in ".!?。！？" for character in form):
+                if _has_sentence_boundary(text, start, cursor):
                     sentence_order += 1
                 continue
             lemma = (
@@ -904,6 +937,26 @@ def _analyze_lexical(
             for (section, size, term, representation), count in ngram_counts.items()
         ),
     )
+
+
+def _has_sentence_boundary(text: str, start: int, end: int) -> bool:
+    for position in range(start, min(end, len(text))):
+        character = text[position]
+        if character in "!?。！？؟\n":
+            return True
+        if character != ".":
+            continue
+        previous = text[position - 1] if position else ""
+        following = text[position + 1] if position + 1 < len(text) else ""
+        if previous.isdigit() and following.isdigit():
+            continue
+        prefix = text[max(0, position - 8):position + 1].casefold()
+        if re.search(r"(?:\b(?:e\.g|i\.e|u\.s|t|т)\.)$", prefix):
+            continue
+        if re.search(r"(?:https?://|www\.)[^\s]*$", prefix):
+            continue
+        return True
+    return False
 
 
 def _match_token_queries(

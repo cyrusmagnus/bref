@@ -69,6 +69,16 @@ def test_does_not_merge_numbers_from_adjacent_independent_links():
     assert [candidate.text for candidate in result.candidates] == ["10", "20"]
 
 
+def test_recognizes_iso_currency_codes_and_arabic_indic_digits_without_guessing_codes():
+    from bref.analyze.facts import _currency_code, _normalize_number
+
+    assert _currency_code("1 250,50 AED") == "AED"
+    assert _currency_code("2 500 000 KZT") == "KZT"
+    assert _currency_code("123 XYZ") is None
+    assert _normalize_number("١٬٢٣٤٫٥٦") == ("1234.56", False)
+    assert _normalize_number("1,234") == (None, True)
+
+
 def test_normalizes_unambiguous_currency_percentage_and_quantity_values():
     page = _page(
         "normalized-values",
