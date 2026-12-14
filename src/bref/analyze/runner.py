@@ -17,10 +17,21 @@ def run_analysis(
     """Analyze every manifest page and return the published artifact manifest."""
     pages = ingest_fetch_manifest(manifest_path, project_root)
     documents = tuple(build_document(page) for page in pages)
-    structures = tuple(extract_structure(page) for page in pages)
+    structures = tuple(
+        extract_structure(page, document)
+        for page, document in zip(pages, documents, strict=True)
+    )
     research_queries = tuple(source for page in pages for source in page.sources)
     languages = analyze_language(pages, structures, documents, research_queries)
     facts = analyze_facts(pages, structures, languages, documents)
     corpus = analyze_corpus(structures, languages, facts)
     target = output_dir if output_dir is not None else manifest_path.parent / "analysis"
-    return export_analysis(target, structures, languages, facts, corpus, documents)
+    return export_analysis(
+        target,
+        structures,
+        languages,
+        facts,
+        corpus,
+        documents,
+        source_manifest_name=manifest_path.name,
+    )

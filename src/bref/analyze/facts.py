@@ -8,12 +8,13 @@ surface patterns. This is candidate extraction, not truth verification.
 import re
 from bisect import bisect_right
 from collections.abc import Sequence
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, replace
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 
 from dateparser.search import search_dates
 
-from bref.analyze.document import CanonicalDocument
+from bref.analyze.document import CanonicalDocument, build_document
 from bref.analyze.ingest import IngestedPage
 from bref.analyze.language import LanguagePage
 from bref.analyze.structure import StructurePage
@@ -31,6 +32,18 @@ class FactCandidate:
     context_truncated: bool
     text_truncated: bool
     method: str = "surface_pattern"
+    candidate_id: str | None = None
+    section_id: str | None = None
+    fragment_id: str | None = None
+    zone: str | None = None
+    document_char_start: int | None = None
+    document_char_end: int | None = None
+    offset_basis: str = "canonical_document_text_unicode_codepoints"
+    normalized_value: str | None = None
+    currency: str | None = None
+    unit: str | None = None
+    normalization_status: str = "not_applicable"
+    ambiguous: bool = False
 
 
 @dataclass(frozen=True)
@@ -60,6 +73,18 @@ _CURRENCY = (
 _UNITS = (
     r"(?:kg|g|mg|lb|lbs|oz|km|cm|mm|m|mi|ft|in|°C|°F|℃|℉|мг|кг|г|см|мм|м|км|л|мл)"
 )
+_DURATION_UNITS = (
+    r"(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?|years?|"
+    r"секунд(?:а|ы)?|минут(?:а|ы)?|час(?:а|ов)?|день|дня|дней|недел(?:я|и)|"
+    r"месяц(?:а|ев)?|год(?:а|ов)?|лет)"
+)
+_RANGE_NUMBER = (
+    r"(?<!\w)(?P<currency_symbol>[$€£¥₽]\s*)?"
+    r"(?P<range_start>" + _UNSIGNED_NUMBER + r")\s*(?:[-–—]|\bto\b|\bдо\b)\s*"
+    r"(?P<range_end>" + _UNSIGNED_NUMBER + r")"
+    r"(?P<range_suffix>\s*(?:USD|EUR|GBP|JPY|RUB|UZS|UZB|%|％|" + _UNITS + r"|"
+    + _DURATION_UNITS + r"))?(?!\w)"
+)
 _ENGLISH_MONTH = r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
 _RUSSIAN_MONTH = r"(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)"
 _MONTH_DATE = (
@@ -69,9 +94,12 @@ _MONTH_DATE = (
 _TIME = r"(?<!\d)(?:(?:[01]?\d|2[0-3]):[0-5]\d(?!\s?[AP]M)|(?:0?[1-9]|1[0-2]):[0-5]\d\s?[AP]M)(?!\w)"
 _PATTERNS = (
     ("phone", re.compile(r"(?<!\w)\+?[\d ()-]{10,}\d(?!\w)")),
-    ("price", re.compile(r"(?<!\w)" + _CURRENCY + r"(?!\w)", re.IGNORECASE)),
-    ("quantity", re.compile(r"(?<!\w)" + _NUMBER + r"\s*" + _UNITS + r"(?!\w)", re.IGNORECASE)),
     ("date_time", re.compile(_MONTH_DATE + r"|(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)|" + _TIME, re.IGNORECASE)),
+    ("numeric_range", re.compile(_RANGE_NUMBER, re.IGNORECASE)),
+    ("price", re.compile(r"(?<!\w)" + _CURRENCY + r"(?!\w)", re.IGNORECASE)),
+    ("percentage", re.compile(r"(?<!\w)" + _NUMBER + r"\s*[%％](?!\w)")),
+    ("duration", re.compile(r"(?<!\w)" + _NUMBER + r"\s*" + _DURATION_UNITS + r"(?!\w)", re.IGNORECASE)),
+    ("quantity", re.compile(r"(?<!\w)" + _NUMBER + r"\s*" + _UNITS + r"(?!\w)", re.IGNORECASE)),
     ("quote", re.compile(r"“[^”\n]+”|«[^»\n]+»|\"[^\"\n]+\"|‘[^’\n]+’|(?<!\w)'[^'\n]+'")),
     ("numeric", re.compile(r"(?<![\w/])[+-]?\d+(?:[.,/]\d+)*(?![\w/])")),
 )
@@ -128,6 +156,8 @@ def analyze_facts(
                     else ((), "not_applicable")
                 )
                 candidates = _extract_candidates(text, list(extracted.ranges), list(extracted.quotes), date_spans)
+                document = documents_by_id.get(page.page_id) or build_document(page, extracted)
+                candidates = _link_candidates(page.page_id, candidates, document)
                 errors = ()
                 status = "complete"
                 operation_statuses = (("surface_patterns", "computed"), ("locale_dates", date_status))
@@ -176,12 +206,11 @@ def _locale_date_spans(text: str, language_code: str | None) -> tuple[tuple[tupl
     spans = []
     cursor = 0
     for candidate, _ in matches:
-        start = text.find(candidate, cursor)
-        if start < 0:
-            start = text.casefold().find(candidate.casefold(), cursor)
-        if start >= 0:
-            spans.append((start, start + len(candidate)))
-            cursor = start + len(candidate)
+        match = re.search(re.escape(candidate), text[cursor:], flags=re.IGNORECASE)
+        if match:
+            start = cursor + match.start()
+            spans.append((start, start + len(match.group())))
+            cursor = start + len(match.group())
     return tuple(spans), "computed"
 
 
@@ -200,8 +229,9 @@ def _extract_candidates(
     for kind, pattern in _PATTERNS:
         for match in pattern.finditer(text):
             span = match.span()
-            if kind == "numeric" and any(
-                start <= span[0] and span[1] <= end for start, end in matches
+            if any(
+                span[0] < existing_end and existing_start < span[1]
+                for existing_start, existing_end in matches
             ):
                 continue
             if span not in matches:
@@ -221,6 +251,9 @@ def _extract_candidates(
             _, range_end, heading = ranges[range_index]
             if start < range_end:
                 section = heading
+        normalized_value, currency, unit, normalization_status, ambiguous = (
+            _normalized_fact_value(kind, text[start:end])
+        )
         candidates.append(
             FactCandidate(
                 kind=kind,
@@ -231,6 +264,158 @@ def _extract_candidates(
                 context_truncated=context_start > 0 or context_end < len(text),
                 text_truncated=text_end < end,
                 method=methods[(start, end)],
+                document_char_start=start,
+                document_char_end=end,
+                normalized_value=normalized_value,
+                currency=currency,
+                unit=unit,
+                normalization_status=normalization_status,
+                ambiguous=ambiguous,
             )
         )
     return tuple(candidates)
+
+
+def _normalized_fact_value(
+    kind: str, raw_value: str
+) -> tuple[str | None, str | None, str | None, str, bool]:
+    if kind == "numeric_range":
+        match = re.fullmatch(_RANGE_NUMBER, raw_value.strip(), re.IGNORECASE)
+        if match is None:
+            return None, None, None, "unparsed", False
+        start, start_ambiguous = _normalize_number(match.group("range_start"))
+        end, end_ambiguous = _normalize_number(match.group("range_end"))
+        suffix = (match.group("range_suffix") or "").strip()
+        symbol = (match.group("currency_symbol") or "").strip()
+        currency = _currency_code(suffix) or _currency_symbol(symbol)
+        currency_ambiguous = symbol in {"$", "¥"}
+        unit = _canonical_unit(suffix)
+        number_ambiguous = start_ambiguous or end_ambiguous
+        ambiguous = number_ambiguous or currency_ambiguous
+        value = f"{start}..{end}" if start is not None and end is not None and not number_ambiguous else None
+        status = "ambiguous" if number_ambiguous else "partial" if currency_ambiguous else "normalized"
+        return value, currency, unit, status, ambiguous
+    if kind == "date_time":
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_value):
+            try:
+                return date.fromisoformat(raw_value).isoformat(), None, None, "normalized", False
+            except ValueError:
+                return None, None, None, "invalid", False
+        ambiguous_numeric_date = re.fullmatch(r"\d{1,2}[./-]\d{1,2}[./-]\d{2,4}", raw_value)
+        if ambiguous_numeric_date:
+            return None, None, None, "ambiguous", True
+        return None, None, None, "not_normalized", False
+    if kind not in {"numeric", "price", "percentage", "quantity", "duration"}:
+        return None, None, None, "not_applicable", False
+    if kind == "numeric" and "/" in raw_value:
+        return None, None, None, "ambiguous", True
+
+    number_match = re.search(_NUMBER, raw_value)
+    if number_match is None:
+        return None, None, None, "unparsed", False
+    normalized_value, number_ambiguous = _normalize_number(number_match.group())
+
+    currency = _currency_code(raw_value) or _currency_symbol(raw_value)
+    currency_ambiguous = currency is None and ("$" in raw_value or "¥" in raw_value)
+    unit = _canonical_unit(raw_value)
+    if kind == "percentage":
+        unit = "%"
+    ambiguous = number_ambiguous or currency_ambiguous
+    status = "ambiguous" if number_ambiguous else "partial" if currency_ambiguous else "normalized"
+    return (None if number_ambiguous else normalized_value), currency, unit, status, ambiguous
+
+
+def _currency_code(value: str) -> str | None:
+    codes = re.findall(r"\b(?:USD|EUR|GBP|JPY|RUB|UZS|UZB)\b", value, re.IGNORECASE)
+    if codes:
+        return {"UZB": "UZS"}.get(codes[0].upper(), codes[0].upper())
+    if re.search(r"\b(?:so['’]?m|сум(?:а|ов)?)\b", value, re.IGNORECASE):
+        return "UZS"
+    if re.search(r"\bевро\b", value, re.IGNORECASE):
+        return "EUR"
+    if re.search(r"\bруб(?:\.|ля|лей)?\b", value, re.IGNORECASE):
+        return "RUB"
+    return None
+
+
+def _currency_symbol(value: str) -> str | None:
+    for symbol, code in (("€", "EUR"), ("£", "GBP"), ("₽", "RUB")):
+        if symbol in value:
+            return code
+    return None
+
+
+def _canonical_unit(value: str) -> str | None:
+    unit_match = re.search(
+        r"(?<!\w)(?:" + _UNITS + r"|" + _DURATION_UNITS + r")$",
+        value.strip(),
+        re.IGNORECASE,
+    )
+    if unit_match is None:
+        return "%" if "%" in value or "％" in value else None
+    unit = unit_match.group().casefold()
+    return {
+        "hour": "h", "hours": "h", "hr": "h", "hrs": "h",
+        "minute": "min", "minutes": "min", "min": "min", "mins": "min",
+        "second": "s", "seconds": "s", "sec": "s", "secs": "s",
+        "day": "d", "days": "d", "week": "week", "weeks": "week",
+        "год": "year", "года": "year", "лет": "year",
+        "час": "h", "часа": "h", "часов": "h",
+        "минут": "min", "минута": "min", "минуты": "min",
+        "секунд": "s", "секунда": "s", "секунды": "s",
+        "день": "d", "дня": "d", "дней": "d",
+    }.get(unit, unit)
+
+
+def _normalize_number(raw_value: str) -> tuple[str | None, bool]:
+    value = raw_value.replace(" ", "").replace("\u00a0", "").replace("\u202f", "")
+    comma, period = value.rfind(","), value.rfind(".")
+    ambiguous = False
+    if comma >= 0 and period >= 0:
+        decimal_separator = "," if comma > period else "."
+        grouping_separator = "." if decimal_separator == "," else ","
+        value = value.replace(grouping_separator, "").replace(decimal_separator, ".")
+    elif comma >= 0 or period >= 0:
+        separator = "," if comma >= 0 else "."
+        left, right = value.rsplit(separator, 1)
+        if len(right) == 3 and left.lstrip("+-").isdigit():
+            return None, True
+        value = left + "." + right
+    try:
+        number = Decimal(value)
+    except InvalidOperation:
+        return None, True
+    normalized = format(number, "f")
+    if "." in normalized:
+        normalized = normalized.rstrip("0").rstrip(".")
+    return normalized, ambiguous
+
+
+def _link_candidates(
+    page_id: str,
+    candidates: tuple[FactCandidate, ...],
+    document: CanonicalDocument,
+) -> tuple[FactCandidate, ...]:
+    sections = {section.order: section for section in document.sections}
+    linked = []
+    for candidate in candidates:
+        start, end = candidate.document_char_start, candidate.document_char_end
+        fragments = [
+            fragment for fragment in document.fragments
+            if start is not None and end is not None
+            and fragment.char_start <= start and end <= fragment.char_end
+        ]
+        fragment = min(
+            fragments,
+            key=lambda item: item.char_end - item.char_start,
+            default=None,
+        )
+        section = sections.get(candidate.section_heading_order)
+        linked.append(replace(
+            candidate,
+            candidate_id=f"{page_id}:fact:{candidate.order}",
+            section_id=section.section_id if section is not None else None,
+            fragment_id=fragment.fragment_id if fragment is not None else None,
+            zone=fragment.zone if fragment is not None else section.zone if section else None,
+        ))
+    return tuple(linked)

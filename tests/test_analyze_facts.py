@@ -1,5 +1,6 @@
 from dataclasses import replace
 
+from bref.analyze.document import build_document
 from bref.analyze.facts import analyze_facts
 from bref.analyze.ingest import IngestedPage
 from bref.analyze.language import analyze_language
@@ -68,6 +69,105 @@ def test_does_not_merge_numbers_from_adjacent_independent_links():
     assert [candidate.text for candidate in result.candidates] == ["10", "20"]
 
 
+def test_normalizes_unambiguous_currency_percentage_and_quantity_values():
+    page = _page(
+        "normalized-values",
+        "<p>Costs 25 USD, tax 15%, weighs 2 kg.</p>",
+    )
+
+    candidates = _analyze(page)[0].candidates
+    by_text = {candidate.text: candidate for candidate in candidates}
+
+    assert by_text["25 USD"].normalized_value == "25"
+    assert by_text["25 USD"].currency == "USD"
+    assert by_text["25 USD"].normalization_status == "normalized"
+    assert by_text["15%"].kind == "percentage"
+    assert by_text["15%"].normalized_value == "15"
+    assert by_text["2 kg"].unit == "kg"
+    assert by_text["2 kg"].normalized_value == "2"
+
+
+def test_normalizes_only_valid_iso_dates_and_preserves_ambiguous_date_values():
+    page = _page(
+        "iso-date-normalization",
+        "<p>Valid 2024-06-18; invalid 2024-02-31; ambiguous 03/04/2024.</p>",
+    )
+
+    candidates = _analyze(page)[0].candidates
+    by_text = {candidate.text: candidate for candidate in candidates}
+
+    assert by_text["2024-06-18"].normalized_value == "2024-06-18"
+    assert by_text["2024-06-18"].normalization_status == "normalized"
+    assert by_text["2024-02-31"].normalized_value is None
+    assert by_text["2024-02-31"].normalization_status == "invalid"
+    assert by_text["03/04/2024"].normalized_value is None
+    assert by_text["03/04/2024"].normalization_status == "ambiguous"
+    assert by_text["03/04/2024"].ambiguous is True
+
+
+def test_locale_date_spans_map_repeated_raw_candidates_to_each_source_range():
+    page = _page(
+        "repeated-locale-dates",
+        "<p>15 février 2024; puis 15 février 2024.</p>",
+        language="fr",
+    )
+    document = build_document(page)
+    structure = extract_structure(page, document)
+    language = analyze_language([page], [structure], [document])[0]
+
+    result = analyze_facts([page], [structure], [language])[0]
+    dates = [item for item in result.candidates if item.text == "15 février 2024"]
+
+    assert len(dates) == 2
+    assert all(
+        document.text[item.document_char_start:item.document_char_end] == item.text
+        for item in dates
+    )
+    assert dates[0].document_char_start < dates[1].document_char_start
+
+
+def test_locale_date_candidates_never_guess_ambiguous_numeric_order():
+    page = _page(
+        "locale-ambiguous-date", "<p>Updated 03/04/2024.</p>", language="en"
+    )
+    structure = extract_structure(page)
+    language = analyze_language([page], [structure])[0]
+
+    result = analyze_facts([page], [structure], [language])[0]
+    candidate = next(item for item in result.candidates if item.text == "03/04/2024")
+
+    assert candidate.normalized_value is None
+    assert candidate.normalization_status == "ambiguous"
+    assert candidate.ambiguous is True
+
+
+def test_extracts_numeric_ranges_and_normalizes_duration_units():
+    page = _page("ranges", "<p>Costs €5–10 and takes 2 hours.</p>")
+
+    candidates = _analyze(page)[0].candidates
+    range_candidate = next(candidate for candidate in candidates if candidate.kind == "numeric_range")
+    duration = next(candidate for candidate in candidates if candidate.kind == "duration")
+
+    assert range_candidate.text == "€5–10"
+    assert range_candidate.normalized_value == "5..10"
+    assert range_candidate.currency == "EUR"
+    assert duration.text == "2 hours"
+    assert duration.normalized_value == "2"
+    assert duration.unit == "h"
+
+
+def test_ambiguous_currency_symbol_and_thousands_separator_are_not_guessed():
+    page = _page("ambiguous-values", "<p>$1,234</p>")
+
+    candidates = _analyze(page)[0].candidates
+    price = next(candidate for candidate in candidates if candidate.kind == "price")
+
+    assert price.currency is None
+    assert price.normalized_value is None
+    assert price.normalization_status == "ambiguous"
+    assert price.ambiguous is True
+
+
 def test_extracts_explicit_candidates_in_order_with_section_and_bounded_context():
     html = """<html><body>
     <h1>Offer</h1><p>Price $19.99; weight 5 kg; date 2024-06-18 at 14:30.</p>
@@ -95,6 +195,22 @@ def test_extracts_explicit_candidates_in_order_with_section_and_bounded_context(
     assert "99 kg" not in repr(result)
     assert not hasattr(result, "text")
     assert not hasattr(result, "html")
+
+
+def test_fact_candidates_link_to_canonical_document_spans_and_fragments():
+    page = _page("page-fact-evidence", "<main><h1>Offer</h1><p>Price $19.99 today.</p></main>")
+    document = build_document(page)
+
+    result = analyze_facts(
+        [page], [extract_structure(page)], documents=[document]
+    )[0]
+
+    candidate = next(item for item in result.candidates if item.kind == "price")
+    assert candidate.candidate_id == "page-fact-evidence:fact:0"
+    assert document.text[candidate.document_char_start:candidate.document_char_end] == "$19.99"
+    assert candidate.section_id == "page-fact-evidence:section:0"
+    assert candidate.fragment_id is not None
+    assert candidate.zone == "main"
 
 
 def test_extracts_quotes_marked_by_q_and_blockquote_elements():
@@ -239,7 +355,7 @@ def test_bounds_long_page_context_and_marks_truncation():
     assert result.analysis_status == "complete"
 
 
-def test_keeps_ambiguous_values_as_numeric_candidates_without_normalizing():
+def test_keeps_ambiguous_date_like_numbers_and_normalizes_simple_numbers():
     page = _page("page-ambiguous", "<p>Value 03/04/2024, count 12, size 5?</p>")
 
     result = _analyze(page)[0]
@@ -248,7 +364,11 @@ def test_keeps_ambiguous_values_as_numeric_candidates_without_normalizing():
     assert candidates["03/04/2024"] == "numeric"
     assert candidates["12"] == "numeric"
     assert candidates["5"] == "numeric"
-    assert all(not hasattr(candidate, "normalized_value") for candidate in result.candidates)
+    by_text = {candidate.text: candidate for candidate in result.candidates}
+    assert by_text["03/04/2024"].normalized_value is None
+    assert by_text["03/04/2024"].normalization_status == "ambiguous"
+    assert by_text["12"].normalized_value == "12"
+    assert by_text["5"].normalized_value == "5"
 
 
 def test_retains_unavailable_pages_without_fabricated_candidates():

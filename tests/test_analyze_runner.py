@@ -8,7 +8,11 @@ def test_runs_local_analysis_pipeline_and_exports_all_available_evidence(tmp_pat
     report_dir.mkdir(parents=True)
     html_path = tmp_path / "data" / "html" / "page.html"
     html_path.parent.mkdir(parents=True)
-    html = "<html lang='pl'><head><title>Promocja</title></head><body><h1>Casino bonus</h1><p>Cena 20 zł.</p></body></html>"
+    html = (
+        "<html lang='pl'><head><title>Promocja</title><meta name='author' content='A. Writer'>"
+        '<script type="application/ld+json">{"@type":"FAQPage"}</script>'
+        "</head><body><h1>Casino bonus</h1><p>Cena 20 zł.</p></body></html>"
+    )
     html_path.write_text(html, encoding="utf-8")
     manifest_path = report_dir / "fetch.json"
     manifest = {
@@ -33,9 +37,14 @@ def test_runs_local_analysis_pipeline_and_exports_all_available_evidence(tmp_pat
 
     output = report_dir / "analysis"
     assert manifest_out == output / "analysis.json"
+    analysis_manifest = json.loads(manifest_out.read_text(encoding="utf-8"))
+    assert analysis_manifest["source_manifest"] == "fetch.json"
+    assert analysis_manifest["page_count"] == 1
+    assert analysis_manifest["artifact_hash_algorithm"] == "sha256"
     assert {path.name for path in output.iterdir()} == {
         "analysis.json", "pages.jsonl", "structure.jsonl", "sections.jsonl",
         "fragments.jsonl", "language.jsonl", "facts.jsonl", "corpus.json", "statistics", "research",
+        ".generations",
     }
     pages = [json.loads(line) for line in (output / "pages.jsonl").read_text(encoding="utf-8").splitlines()]
     language = json.loads((output / "language.jsonl").read_text(encoding="utf-8").splitlines()[0])
@@ -50,6 +59,25 @@ def test_runs_local_analysis_pipeline_and_exports_all_available_evidence(tmp_pat
     assert [fragment["kind"] for fragment in fragments] == ["heading", "paragraph"]
     assert research_summary["page_count"] == 1
     assert "casino bonus" in overview
+    markdown_path = next((output / "research" / "pages").glob("*.md"))
+    page_markdown = markdown_path.read_text(encoding="utf-8")
+    assert "visible_text_characters:" in page_markdown
+    assert "Casino bonus Cena 20 z\u0142." in page_markdown
+    commercial = [
+        json.loads(line)
+        for line in (output / "research" / "evidence" / "commercial.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    authorship = [
+        json.loads(line)
+        for line in (output / "research" / "evidence" / "authorship.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    geo_aeo = [
+        json.loads(line)
+        for line in (output / "research" / "evidence" / "geo-aeo.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert any(item["raw_value"] == "20" and item["kind"] == "numeric" for item in commercial)
+    assert any(item["raw_value"] == "A. Writer" for item in authorship)
+    assert any("FAQPage" in item["types"] for item in geo_aeo)
     assert pages[0]["language_status"] == "declared"
     assert language["query_matches"][0]["occurrence_count"] == 1
     assert dict(corpus["operation_statuses"])["lexical_statistics"] == "computed"
@@ -57,7 +85,6 @@ def test_runs_local_analysis_pipeline_and_exports_all_available_evidence(tmp_pat
     assert corpus["query_relevance"]
     assert manifest_path.read_bytes() == manifest_before
     assert html_path.read_bytes() == html_before
-
 
 def test_uses_explicit_output_directory(tmp_path):
     report_dir = tmp_path / "reports" / "sample"

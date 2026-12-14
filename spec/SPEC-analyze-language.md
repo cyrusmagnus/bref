@@ -13,7 +13,7 @@ This module measures and structures text evidence for downstream corpus analysis
 ## Tech Stack
 
 - Python 3.12+, `uv`, local inputs from `analyze-ingest` and `analyze-structure`.
-- Lingua 2.2.0 performs local language identification across its packaged models. Simplemma 2.0.0 tokenizes, lemmatizes, and builds n-grams when a bundled dictionary exists for the detected language. The CLI makes no runtime network/model requests.
+- Lingua 2.2.0 performs local language identification. Simplemma 2.0.0 supplies dictionary lemmatization where available and a baseline tokenizer. Chinese, Japanese, Korean, and Thai use dedicated local segmenters (jieba 0.42.1, TinySegmenter 0.4, kiwipiepy 0.25.1, and PyThaiNLP 5.4.1); offsets are retained against canonical Python code points. Other unspaced scripts retain an explicitly labeled grapheme fallback, not a word-segmentation claim. PyICU is not installed because the tested release has no Windows wheel and its build failed in this environment.
 - Do not impose a detector-language allowlist. When identification cannot distinguish a language, retain a valid HTML language declaration if present; otherwise emit `undetermined`. The SERP query language is provenance only and never a fallback.
 - If a page language is identified but a particular operation is unsupported for that language, preserve the identified language and mark that operation unavailable. Continue language-independent measurements where they are well-defined; do not silently substitute the query language or report missing metrics as zero.
 
@@ -30,7 +30,7 @@ This module returns normalized records to the Analyze pipeline. It does not add 
 
 ## Inputs and Outputs
 
-Input: the corresponding `IngestedPage` and `StructurePage` records for each page. Pair by exact `page_id`; preserve all Fetch and SERP provenance. The source HTML is used locally to obtain text for analysis because `StructurePage` intentionally does not contain general body text. Do not modify the source records or HTML.
+Input: the corresponding `IngestedPage` and `StructurePage` records for each page. Pair by exact `page_id`; preserve all Fetch and SERP provenance. The Analyze runner supplies the canonical document for text and section references; direct legacy calls may build one from the page. Structure still parses HTML for metadata and non-text observations. Do not modify the source records or HTML.
 
 Output: exactly one immutable language-analysis record per input page, in input order, including failed Fetch and upstream ingestion-error records. A failed page remains represented but has no fabricated text or metrics.
 
@@ -39,8 +39,8 @@ Proposed normalized fields:
 - Page identity and provenance copied unchanged, including `page_id`, source relationships, Fetch status/errors, and the query languages represented by those sources.
 - Page language as a BCP 47 language tag when detected/declared; otherwise a null code plus a machine-readable `undetermined` status. Include the method (`lingua` or HTML declaration) and Lingua confidence when a detection result exists. User-facing output may render an unknown status as `не определён`.
 - A page-analysis status distinguishing successful, partial, unavailable, and failed input processing. A known language is not changed to `undetermined` merely because one language-specific operation is unsupported.
-- Text metrics at page and available section level: character/paragraph measurements, raw token count, distinct forms, lexical diversity, original-form and lemma frequencies, and 1–3-grams. Tokenization and surface statistics run independently of lemmatizer support; missing lemmas remain null and the lemmatization operation records its limitation.
-- Token and lemma normalized query matches with occurrence counts, section order, and bounded contexts, in addition to exact surface matches. Preserve token/document order and source references. Token `start`/`end` offsets are local to the collapsed-whitespace section text and `token_offset_basis` declares that coordinate system; section order resolves through canonical `sections.jsonl` (`null` is unheaded content).
+- Text metrics at page and available section level: character/paragraph measurements, raw token count, distinct forms, lexical diversity, original-form and lemma frequencies, and configurable 1–5-grams by default. Numeric and alphanumeric tokens are retained; token records include kind, canonical document Unicode-codepoint span, section/fragment IDs, and content zone. Tokenization and surface statistics run independently of lemmatizer support; missing lemmas remain null and the lemmatization operation records its limitation. `tokenizer_method`, `tokenizer_language`, `tokenizer_version`, `token_unit`, and `segmentation_quality_status` are explicit; only language-specific adapters report word units for their supported language families.
+- Token and lemma normalized query matches with occurrence counts and a bounded context for every occurrence, in addition to case-insensitive surface matches. Matches are block/sentence constrained and expose deterministic occurrence/query IDs, token ranges, canonical document spans, raw match, section/fragment references, and match type. `find_kwic` also retrieves every exact single- or multi-token surface/lemma occurrence from the complete token index without crossing sentence/block boundaries; callers may supply canonical text for complete raw matches and bounded context. Token `start`/`end` remain local to the normalized section; separate document spans use Python Unicode code points and section/fragment IDs resolve through canonical artifacts.
 - Exact normalized matches for every source query, with occurrence counts, section/heading references, and short source-context snippets. No translation, semantic expansion, or inferred synonyms.
 - A per-operation status distinguishing computed, unsupported-language, unavailable, and undetermined results. Unsupported lemmatization does not disable tokenization, surface frequency, query matching, or n-grams.
 
@@ -69,7 +69,7 @@ All tests are offline and use small local HTML/text fixtures. Cover:
 - Failed detection producing `undetermined`, with no fallback to query language.
 - Unsupported or undetermined languages retaining extracted surface tokens and frequencies while lemmatization is explicitly marked unsupported/undetermined.
 - Unicode and multilingual text, case/normalization behavior, original forms, frequencies, n-grams, and page/section metric consistency where supported.
-- Query matching across all source queries without translation or semantic expansion; matches retain section provenance and bounded context.
+- Query matching across all source queries without translation or semantic expansion; matches retain section provenance and bounded context. General KWIC covers repeated surface/lemma terms and phrases, preserves every occurrence, and respects structural boundaries.
 - Full text remains in canonical evidence; no HTML, network, browser, model download, or external AI call.
 - Page-local failures do not discard other pages, and upstream artifacts remain unchanged.
 

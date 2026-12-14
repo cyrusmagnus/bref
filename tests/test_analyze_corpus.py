@@ -90,6 +90,105 @@ def test_aggregates_observed_coverage_formats_and_exact_candidate_recurrence():
     assert result.candidate_recurrence[0].occurrence_count == 3
     assert result.analysis_status == "partial"
     assert dict(result.operation_statuses)["lexical_statistics"] == "unavailable"
+    metrics = result.descriptive_page_metrics[0]
+    assert metrics.character_count == 20
+    assert metrics.paragraph_count == 2
+    assert metrics.heading_count == 0
+    assert metrics.table_count == 0
+
+
+def test_scores_section_relevance_with_documented_bm25_method():
+    structures, languages, facts = _records()
+    relevance_page = replace(
+        languages[0],
+        tokens=(
+            TokenOccurrence(1, 0, "Hotel", "hotel", 0, 5, section_id="section-one"),
+            TokenOccurrence(1, 1, "room", "room", 6, 10, section_id="section-one"),
+            TokenOccurrence(2, 2, "unrelated", "unrelated", 11, 20, section_id="section-two"),
+        ),
+        token_query_matches=(
+            TokenQueryMatch(SOURCE, 2, 2, (), query_terms=("hotel", "room")),
+        ),
+    )
+
+    result = analyze_corpus(structures, (relevance_page, languages[1], languages[2]), facts)
+
+    section_scores = {
+        item.section_id: item for item in result.section_relevance
+        if item.page_id == relevance_page.page_id
+    }
+    assert section_scores["section-one"].bm25_score > section_scores["section-two"].bm25_score
+    assert section_scores["section-one"].query_term_count == 2
+    assert section_scores["section-one"].score_method.startswith("section_bm25(")
+
+
+def test_defines_deduplicated_scoped_corpora_and_separate_term_representations():
+    structures, languages, facts = _records()
+    first = replace(
+        languages[0],
+        sources=(SOURCE, SOURCE),
+        tokens=(
+            TokenOccurrence(None, 0, "Hotels", "hotel", 0, 6, zone="main"),
+            TokenOccurrence(None, 1, "rooms", "room", 7, 12, zone="footer"),
+        ),
+    )
+    second = replace(
+        languages[1],
+        tokens=(TokenOccurrence(None, 0, "Hotel", "hotel", 0, 5, zone="main"),),
+    )
+
+    result = analyze_corpus(structures, (first, second, languages[2]), facts)
+
+    cluster_corpus = next(
+        item for item in result.corpus_definitions
+        if (item.scope, item.key, item.token_representation) == ("cluster", "cluster-a", "surface")
+    )
+    assert cluster_corpus.page_ids == ("page-one", "page-two")
+    assert cluster_corpus.token_count == 3
+    hotel_lemmas = next(
+        item for item in result.scoped_term_statistics
+        if (item.scope, item.key, item.token_representation, item.term)
+        == ("cluster", "cluster-a", "lemma", "hotel")
+    )
+    assert hotel_lemmas.frequency == 2
+    assert hotel_lemmas.document_frequency == 2
+    main_corpus = next(
+        item for item in result.corpus_definitions
+        if (item.scope, item.key, item.token_representation) == ("zone", "main", "surface")
+    )
+    assert main_corpus.page_ids == ("page-one", "page-two")
+    assert main_corpus.token_count == 2
+
+
+def test_keeps_surface_and_lemma_statistics_separate():
+    structures, languages, facts = _records()
+    page = replace(
+        languages[0],
+        language_code="en",
+        tokens=(
+            TokenOccurrence(None, 0, "Hotels", "hotel", 0, 6),
+            TokenOccurrence(None, 1, "HOTELS", "hotel", 7, 13),
+            TokenOccurrence(None, 2, "2027", None, 14, 18, token_kind="number"),
+        ),
+    )
+
+    result = analyze_corpus(structures[:1], (page,), facts[:1])
+
+    surface = next(
+        item for item in result.term_statistics
+        if item.representation == "surface" and item.term == "hotels"
+    )
+    lemma = next(
+        item for item in result.term_statistics
+        if item.representation == "lemma" and item.term == "hotel"
+    )
+    assert surface.collection_frequency == 2
+    assert lemma.collection_frequency == 2
+    assert not any(
+        item.representation == "lemma" and item.term == "hotels"
+        for item in result.term_statistics
+    )
+    assert next(item for item in result.term_statistics if item.term == "2027").representation == "surface"
 
 
 def test_computes_lexical_corpus_metrics_and_query_relevance():
@@ -132,6 +231,8 @@ def test_computes_lexical_corpus_metrics_and_query_relevance():
     assert hotel_room.log_likelihood >= 0
     assert hotel_room.dice == pytest.approx(2 / 3)
     assert hotel_room.scope == "adjacent_within_sentence_and_block"
+    assert len(hotel_room.occurrences) == 1
+    assert hotel_room.occurrences[0].left_token_id == "page-one:lexical-token:0"
     room_keyness = next(
         item for item in result.keyness if item.page_id == "page-one" and item.term == "room"
     )
@@ -144,6 +245,30 @@ def test_computes_lexical_corpus_metrics_and_query_relevance():
     assert room_keyness.reference_corpus_id == "document_vs_remaining_language_corpus"
     assert result.content_overlaps[0].shared_terms == ("hotel",)
     assert dict(result.operation_statuses)["lexical_statistics"] == "computed"
+
+
+def test_cooccurrence_scopes_distinguish_sentence_and_block_windows():
+    structures, languages, facts = _records()
+    tokens = (
+        TokenOccurrence(1, 0, "hotel", "hotel", 0, 5, sentence_order=0, block_order=0, section_id="s1"),
+        TokenOccurrence(1, 1, "room", "room", 6, 10, sentence_order=1, block_order=0, section_id="s1"),
+    )
+    page = replace(languages[0], language_code="en", tokens=tokens)
+
+    result = analyze_corpus(structures[:1], (page,), facts[:1])
+
+    sentence_pairs = {
+        (item.left_term, item.right_term)
+        for item in result.cooccurrences if item.scope == "sentence"
+    }
+    block_pair = next(
+        item for item in result.cooccurrences
+        if item.scope == "block" and (item.left_term, item.right_term) == ("hotel", "room")
+    )
+    assert ("hotel", "room") not in sentence_pairs
+    assert block_pair.frequency == 1
+    assert block_pair.page_counts == (("page-one", 1),)
+    assert block_pair.section_ids == ("s1",)
 
 
 def test_marks_aggregates_partial_when_page_extraction_errors_exist():

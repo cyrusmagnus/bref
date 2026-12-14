@@ -13,6 +13,16 @@ ContentZone = Literal[
 
 
 @dataclass(frozen=True)
+class FragmentCoverage:
+    canonical_character_count: int
+    content_character_count: int
+    fragment_covered_character_count: int
+    uncovered_character_count: int
+    coverage_ratio: float
+    uncovered_reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class DocumentSection:
     section_id: str
     page_id: str
@@ -39,6 +49,10 @@ class DocumentFragment:
     char_start: int
     char_end: int
     dom_tag: str
+    is_atomic: bool = True
+    child_fragment_ids: tuple[str, ...] = ()
+    source_order: int | None = None
+    element_order: int | None = None
 
 
 @dataclass(frozen=True)
@@ -51,6 +65,7 @@ class CanonicalDocument:
     sections: tuple[DocumentSection, ...]
     fragments: tuple[DocumentFragment, ...]
     extraction: TextExtraction
+    coverage: FragmentCoverage
 
 
 def build_document(page: IngestedPage, extraction: TextExtraction | None = None) -> CanonicalDocument:
@@ -60,22 +75,8 @@ def build_document(page: IngestedPage, extraction: TextExtraction | None = None)
     section_ids = {section.order: f"{page_id}:section:{section.order}" for section in extracted.sections}
     if any(section_order is None for _, _, section_order in extracted.ranges):
         section_ids[None] = f"{page_id}:section:unheaded"
-    fragments = tuple(
-        DocumentFragment(
-            fragment_id=f"{page_id}:fragment:{fragment.order}",
-            page_id=page_id,
-            section_id=section_ids.get(fragment.section_order),
-            kind=fragment.kind,
-            order=fragment.order,
-            zone=fragment.zone,
-            text=fragment.text,
-            normalized_text=" ".join(fragment.text.split()),
-            char_start=fragment.char_start,
-            char_end=fragment.char_end,
-            dom_tag=fragment.tag,
-        )
-        for fragment in sorted(extracted.fragments, key=lambda item: item.order)
-    )
+    fragments = _canonical_fragments(extracted, page_id, section_ids)
+    coverage = _fragment_coverage(extracted.text, fragments)
     fragments_by_section: dict[str, list[str]] = {}
     for fragment in fragments:
         if fragment.section_id is not None:
@@ -152,4 +153,146 @@ def build_document(page: IngestedPage, extraction: TextExtraction | None = None)
         sections=tuple(sections),
         fragments=fragments,
         extraction=extracted,
+        coverage=coverage,
+    )
+
+
+def _canonical_fragments(
+    extracted: TextExtraction,
+    page_id: str,
+    section_ids: dict[int | None, str],
+) -> tuple[DocumentFragment, ...]:
+    records = [
+        {
+            "source_order": fragment.order,
+            "element_order": fragment.element_order,
+            "section_order": fragment.section_order,
+            "kind": fragment.kind,
+            "zone": fragment.zone,
+            "text": fragment.text,
+            "start": fragment.char_start,
+            "end": fragment.char_end,
+            "tag": fragment.tag,
+            "record_id": index,
+            "children": set(),
+        }
+        for index, fragment in enumerate(extracted.fragments)
+    ]
+    for parent_index, parent in enumerate(records):
+        for child_index, child in enumerate(records):
+            same_span = parent["start"] == child["start"] and parent["end"] == child["end"]
+            contains = parent["start"] <= child["start"] and child["end"] <= parent["end"]
+            if parent_index != child_index and contains and (
+                not same_span or parent["source_order"] < child["source_order"]
+            ):
+                parent["children"].add(child["record_id"])
+
+    atomic_intervals = _merge_intervals(
+        (record["start"], record["end"])
+        for record in records if not record["children"]
+    )
+    gaps = []
+    cursor = 0
+    for start, end in (*atomic_intervals, (len(extracted.text), len(extracted.text))):
+        if cursor < start:
+            raw = extracted.text[cursor:start]
+            leading = len(raw) - len(raw.lstrip())
+            text = raw.strip()
+            if text:
+                gap_start = cursor + leading
+                parent = min(
+                    (
+                        record for record in records
+                        if record["start"] <= gap_start < record["end"]
+                    ),
+                    key=lambda record: record["end"] - record["start"],
+                    default=None,
+                )
+                section_order = parent["section_order"] if parent else _section_at(extracted, gap_start)
+                gaps.append({
+                    "source_order": len(records) + len(gaps),
+                    "element_order": None,
+                    "section_order": section_order,
+                    "kind": "generic_text",
+                    "zone": parent["zone"] if parent else "unknown",
+                    "text": text,
+                    "start": gap_start,
+                    "end": gap_start + len(text),
+                    "tag": "#text",
+                    "record_id": len(records) + len(gaps),
+                    "children": set(),
+                })
+        cursor = max(cursor, end)
+    records.extend(gaps)
+    records.sort(key=lambda record: (record["start"], -record["end"], record["source_order"]))
+    order_by_record_id = {record["record_id"]: order for order, record in enumerate(records)}
+    fragment_ids = [f"{page_id}:fragment:{order}" for order in range(len(records))]
+    return tuple(
+        DocumentFragment(
+            fragment_id=fragment_ids[order],
+            page_id=page_id,
+            section_id=section_ids.get(record["section_order"]),
+            kind=record["kind"],
+            order=order,
+            zone=record["zone"],
+            text=record["text"],
+            normalized_text=" ".join(record["text"].split()),
+            char_start=record["start"],
+            char_end=record["end"],
+            dom_tag=record["tag"],
+            is_atomic=not record["children"],
+            child_fragment_ids=tuple(
+                fragment_ids[order_by_record_id[index]] for index in sorted(record["children"])
+            ),
+            source_order=record["source_order"],
+            element_order=record["element_order"],
+        )
+        for order, record in enumerate(records)
+    )
+
+
+def _section_at(extracted: TextExtraction, position: int) -> int | None:
+    for start, end, section_order in extracted.ranges:
+        if start <= position < end:
+            return section_order
+    return None
+
+
+def _merge_intervals(intervals) -> tuple[tuple[int, int], ...]:
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(intervals):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return tuple(merged)
+
+
+def _fragment_coverage(
+    text: str, fragments: tuple[DocumentFragment, ...]
+) -> FragmentCoverage:
+    intervals = _merge_intervals(
+        (fragment.char_start, fragment.char_end)
+        for fragment in fragments if fragment.is_atomic
+    )
+    merged: list[tuple[int, int]] = []
+    for start, end in intervals:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    content_count = sum(not character.isspace() for character in text)
+    covered_count = sum(
+        not character.isspace()
+        for start, end in merged
+        for character in text[start:end]
+    )
+    uncovered_count = content_count - covered_count
+    return FragmentCoverage(
+        canonical_character_count=len(text),
+        content_character_count=content_count,
+        fragment_covered_character_count=covered_count,
+        uncovered_character_count=uncovered_count,
+        coverage_ratio=covered_count / content_count if content_count else 1.0,
+        uncovered_reasons=("uncovered_text",) if uncovered_count else (),
     )

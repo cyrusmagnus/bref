@@ -39,6 +39,71 @@ def test_extracts_content_fragments_with_offsets_and_section_links():
     assert [(item.heading, item.level) for item in extracted.sections] == [("Раздел", 1)]
 
 
+def test_fragment_coverage_includes_generic_containers_and_controls():
+    extracted = extract_text(
+        "<div>Характеристика <span>значение</span></div>"
+        "<button>Демо</button><a href='/details'>Подробнее</a>"
+    )
+
+    covered = {
+        position
+        for fragment in extracted.fragments
+        for position in range(fragment.char_start, fragment.char_end)
+    }
+    assert all(
+        character.isspace() or position in covered
+        for position, character in enumerate(extracted.text)
+    )
+    assert [(fragment.kind, fragment.text) for fragment in extracted.fragments] == [
+        ("generic_text", "Характеристика значение"),
+        ("button_text", "Демо"),
+        ("link_text", "Подробнее"),
+    ]
+
+
+def test_generic_fragments_keep_sibling_block_boundaries():
+    extracted = extract_text("<div>red</div><div>fox</div>")
+
+    assert [fragment.text for fragment in extracted.fragments] == ["red", "fox"]
+    assert [fragment.kind for fragment in extracted.fragments] == ["generic_text", "generic_text"]
+
+
+def test_atomic_fragments_cover_nested_content_without_double_counting():
+    page = IngestedPage(
+        "nested-atoms", "https://example.test/", None, "page.html",
+        "<main><p>Before <a>click</a> after</p><ul><li>outer<ul><li>inner</li></ul></li></ul></main>",
+        (), "success", 1, None, None,
+    )
+
+    document = build_document(page)
+    atomic = [fragment for fragment in document.fragments if fragment.is_atomic]
+    coverage = [0] * len(document.text)
+    for fragment in atomic:
+        for position in range(fragment.char_start, fragment.char_end):
+            if not document.text[position].isspace():
+                coverage[position] += 1
+
+    assert all(count == 1 for count, character in zip(coverage, document.text, strict=True) if not character.isspace())
+    assert document.coverage.uncovered_character_count == 0
+    assert any(fragment.child_fragment_ids for fragment in document.fragments if not fragment.is_atomic)
+
+
+def test_document_reports_fragment_coverage():
+    page = IngestedPage(
+        "coverage", "https://example.test/", None, "page.html",
+        "<main><div>Text <span>inside</span></div></main>", (), "success", 1, None, None,
+    )
+
+    document = build_document(page)
+
+    assert document.coverage.canonical_character_count == len(document.text)
+    assert document.coverage.content_character_count == len(document.text.replace(" ", ""))
+    assert document.coverage.fragment_covered_character_count == document.coverage.content_character_count
+    assert document.coverage.uncovered_character_count == 0
+    assert document.coverage.coverage_ratio == 1.0
+    assert document.coverage.uncovered_reasons == ()
+
+
 def test_line_break_creates_a_text_and_lexical_boundary():
     extracted = extract_text("<p>First line<br>Second line</p>")
 

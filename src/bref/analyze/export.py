@@ -3,7 +3,9 @@
 import hashlib
 import json
 import os
+import shutil
 import tempfile
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import fields, is_dataclass, replace
 from pathlib import Path
@@ -13,7 +15,7 @@ from bref.analyze.corpus import CorpusAnalysis
 from bref.analyze.document import CanonicalDocument
 from bref.analyze.facts import FactsPage
 from bref.analyze.language import LanguagePage
-from bref.analyze.overlap import exact_fragment_overlaps
+from bref.analyze.overlap import exact_fragment_overlaps, fuzzy_fragment_overlaps
 from bref.analyze.research import build_research_artifacts
 from bref.analyze.status import overall_analysis_status
 from bref.analyze.structure import StructurePage
@@ -23,7 +25,7 @@ _ARTIFACT_NAMES = (
     "language.jsonl", "facts.jsonl", "corpus.json",
     "statistics/keyness.jsonl", "statistics/overlaps.jsonl",
     "research/overview.md", "research/summary.json", "research/competitors.jsonl",
-    "research/corpus_summary.json", "research/data_index.json",
+    "research/corpus_summary.json", "research/data_index.json", "research/page_index.json",
 )
 
 
@@ -34,6 +36,8 @@ def export_analysis(
     facts: Sequence[FactsPage],
     corpus: CorpusAnalysis,
     documents: Sequence[CanonicalDocument],
+    summary_limit: int = 50,
+    source_manifest_name: str | None = None,
 ) -> Path:
     """Export completed page analyses and corpus observations."""
     _validate_pages(structures, languages, facts, corpus)
@@ -49,6 +53,7 @@ def export_analysis(
             "final_url": fact.final_url,
             "sources": fact.sources,
             "full_text": documents_by_id[fact.page_id].text if fact.page_id in documents_by_id else None,
+            "fragment_coverage": documents_by_id[fact.page_id].coverage if fact.page_id in documents_by_id else None,
             "fetch_status": fact.fetch_status,
             "fetch_attempts": fact.fetch_attempts,
             "fetch_error": fact.fetch_error,
@@ -81,6 +86,10 @@ def export_analysis(
             "links": page.links,
             "structured_data": page.structured_data,
             "controls": page.controls,
+            "tables": page.tables,
+            "lists": page.lists,
+            "metadata": page.metadata,
+            "media": page.media,
             "extraction_errors": page.extraction_errors,
         }
         for page in structures
@@ -96,9 +105,16 @@ def export_analysis(
         for fragment in document.fragments
     ]
     fact_row_count = sum(len(page.candidates) for page in facts)
-    overlaps = exact_fragment_overlaps(tuple(documents))
+    overlaps = (
+        *exact_fragment_overlaps(tuple(documents)),
+        *fuzzy_fragment_overlaps(tuple(documents)),
+    )
     research = build_research_artifacts(
-        tuple(structures), tuple(languages), tuple(facts), corpus, tuple(documents)
+        tuple(structures), tuple(languages), tuple(facts), corpus, tuple(documents), summary_limit
+    )
+    artifact_names = (
+        *_ARTIFACT_NAMES,
+        *sorted(set(research) - set(_ARTIFACT_NAMES)),
     )
     records: dict[str, tuple[Iterable[object], int, str]] = {
         "pages.jsonl": (page_rows, len(page_rows), "jsonl"),
@@ -123,34 +139,40 @@ def export_analysis(
             "jsonl",
         ),
         "corpus.json": ((replace(corpus, keyness=()),), 1, "json"),
+        "research/page_index.json": ((None,), 1, "page_index"),
         "statistics/keyness.jsonl": (corpus.keyness, len(corpus.keyness), "jsonl"),
         "statistics/overlaps.jsonl": (overlaps, len(overlaps), "jsonl"),
     }
 
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
+    generations_dir = directory / ".generations"
+    generations_dir.mkdir(parents=True, exist_ok=True)
+    staging_dir = Path(tempfile.mkdtemp(prefix=".staging-", dir=generations_dir))
     temporary_files: dict[str, Path] = {}
     artifact_rows = []
+    page_index: dict[str, dict[str, list[dict[str, int]]]] = {}
     try:
         for filename, value in research.items():
             record_count = len(value) if isinstance(value, list) else 1
             format_name = "jsonl" if filename.endswith(".jsonl") else "markdown" if filename.endswith(".md") else "json"
             records[filename] = (value if isinstance(value, list) else (value,), record_count, format_name)
 
-        for filename in _ARTIFACT_NAMES:
+        for filename in artifact_names:
             items, record_count, format_name = records[filename]
-            temporary_directory = directory / Path(filename).parent
+            temporary_directory = staging_dir / Path(filename).parent
             temporary_directory.mkdir(parents=True, exist_ok=True)
-            descriptor, temporary_name = tempfile.mkstemp(
-                prefix=f".{Path(filename).name}.", suffix=".tmp", dir=temporary_directory
-            )
-            temporary_path = Path(temporary_name)
+            temporary_path = temporary_directory / Path(filename).name
             temporary_files[filename] = temporary_path
-            with os.fdopen(descriptor, "wb") as temporary_file:
+            with temporary_path.open("wb") as temporary_file:
                 if format_name == "jsonl":
-                    written_count = _write_jsonl(temporary_file, items)
+                    written_count = _write_jsonl(temporary_file, items, filename, page_index)
                 elif format_name == "json":
                     written_count = _write_json(temporary_file, next(iter(items)))
+                elif format_name == "page_index":
+                    written_count = _write_json(
+                        temporary_file, {"schema_version": 1, "pages": page_index}
+                    )
                 else:
                     written_count = _write_text(temporary_file, next(iter(items)))
             if written_count != record_count:
@@ -158,16 +180,37 @@ def export_analysis(
             artifact_rows.append(
                 {
                     "filename": filename,
-                    "format": format_name,
-                    "record_count": record_count,
+                    "format": "json" if format_name == "page_index" else format_name,
+                    "record_count": written_count,
                     "size_bytes": temporary_path.stat().st_size,
                     "sha256": _sha256(temporary_path),
                 }
             )
 
+        generation_input = json.dumps(
+            [(row["filename"], row["sha256"], row["size_bytes"]) for row in artifact_rows],
+            separators=(",", ":"),
+        ).encode("utf-8")
+        generation_id = hashlib.sha256(generation_input).hexdigest()[:32]
+        generation_path = Path(".generations") / generation_id
+        final_generation_dir = directory / generation_path
+        for row in artifact_rows:
+            row["storage_path"] = (generation_path / row["filename"]).as_posix()
         manifest = {
-            "schema_version": 7,
-            "page_count": len(structures),
+            "schema_version": 8,
+            "generation_id": generation_id,
+            "generation_path": generation_path.as_posix(),
+            "source_manifest": source_manifest_name,
+            "page_count": len(page_rows),
+            "analysis_status_counts": dict(sorted(Counter(
+                row["analysis_status"] for row in page_rows
+            ).items())),
+            "module_error_page_ids": {
+                "structure": tuple(row["page_id"] for row in page_rows if row["structure_extraction_errors"]),
+                "language": tuple(row["page_id"] for row in page_rows if row["language_analysis_status"] == "failed"),
+                "facts": tuple(row["page_id"] for row in page_rows if row["fact_extraction_errors"]),
+            },
+            "artifact_hash_algorithm": "sha256",
             "artifacts": artifact_rows,
         }
         descriptor, temporary_name = tempfile.mkstemp(
@@ -178,22 +221,36 @@ def export_analysis(
         with os.fdopen(descriptor, "wb") as temporary_file:
             _write_json(temporary_file, manifest)
 
-        manifest_path = directory / "analysis.json"
-        try:
-            manifest_path.unlink()
-        except FileNotFoundError:
-            pass
-        for filename in _ARTIFACT_NAMES:
+        if final_generation_dir.exists():
+            for row in artifact_rows:
+                existing = final_generation_dir / row["filename"]
+                if not existing.is_file() or _sha256(existing) != row["sha256"]:
+                    raise ValueError("An existing content-addressed generation failed checksum verification.")
+            shutil.rmtree(staging_dir)
+        else:
+            os.replace(staging_dir, final_generation_dir)
+        for filename in artifact_names:
             destination = directory / filename
             destination.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(temporary_files[filename], destination)
-        os.replace(temporary_files["analysis.json"], manifest_path)
+            descriptor, alias_name = tempfile.mkstemp(
+                prefix=f".{Path(filename).name}.", suffix=".tmp", dir=destination.parent
+            )
+            os.close(descriptor)
+            alias_path = Path(alias_name)
+            temporary_files[f"alias:{filename}"] = alias_path
+            shutil.copyfile(final_generation_dir / filename, alias_path)
+            os.replace(alias_path, destination)
+        os.replace(temporary_files["analysis.json"], directory / "analysis.json")
     finally:
         for temporary_path in temporary_files.values():
             try:
                 temporary_path.unlink()
             except OSError:
                 pass
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        if generations_dir.exists() and not any(generations_dir.iterdir()):
+            generations_dir.rmdir()
 
     return directory / "analysis.json"
 
@@ -218,12 +275,24 @@ def _write_text(file, value: str) -> int:
     return 1
 
 
-def _write_jsonl(file, records: Iterable[object]) -> int:
+def _write_jsonl(file, records: Iterable[object], filename: str, page_index) -> int:
     count = 0
     for record in records:
+        start = file.tell()
         _write_json(file, record)
+        reference = {"offset": start, "length": file.tell() - start}
+        for page_id in _record_page_ids(record):
+            page_index.setdefault(page_id, {}).setdefault(filename, []).append(reference)
         count += 1
     return count
+
+
+def _record_page_ids(record: object) -> tuple[str, ...]:
+    page_id = record.get("page_id") if isinstance(record, Mapping) else getattr(record, "page_id", None)
+    if page_id is not None:
+        return (page_id,)
+    page_ids = record.get("page_ids", ()) if isinstance(record, Mapping) else getattr(record, "page_ids", ())
+    return tuple(page_ids)
 
 
 def _write_json(file, value: object) -> int:

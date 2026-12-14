@@ -12,10 +12,15 @@ TEXT_BOUNDARY_TAGS = {
     "table", "td", "th", "tr", "ul", "a",
 }
 _HEADING_TAGS = {f"h{level}" for level in range(1, 7)}
+_GENERIC_BOUNDARY_TAGS = TEXT_BOUNDARY_TAGS - {"a", "br", "button", "hr"}
 _FRAGMENT_KINDS = {
     **{tag: "heading" for tag in _HEADING_TAGS},
+    "a": "link_text",
+    "button": "button_text",
+    "pre": "preformatted_text",
     "p": "paragraph",
     "li": "list_item",
+    "caption": "caption",
     "td": "table_cell",
     "th": "table_header",
     "blockquote": "quote",
@@ -23,6 +28,7 @@ _FRAGMENT_KINDS = {
     "dd": "definition",
     "figcaption": "caption",
 }
+TEXT_FRAGMENT_TAGS = frozenset(_FRAGMENT_KINDS)
 
 
 @dataclass(frozen=True)
@@ -35,6 +41,7 @@ class TextFragment:
     char_end: int
     tag: str
     zone: str
+    element_order: int | None = None
 
 
 @dataclass(frozen=True)
@@ -54,6 +61,7 @@ class _FragmentBuilder:
     start: int
     chunks: list[str]
     zone: str
+    element_order: int | None = None
 
 
 @dataclass(frozen=True)
@@ -75,12 +83,15 @@ class _TextExtractor(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
         self.ranges: list[tuple[int, int, int | None]] = []
+        self._range_zones: list[str] = []
         self.sections: dict[int | None, list[str]] = {}
         self.paragraph_counts: dict[int | None, int] = {}
         self.quotes: list[tuple[int, int]] = []
         self.fragments: list[TextFragment] = []
         self._active_fragments: list[_FragmentBuilder] = []
+        self._generic_boundaries: set[int] = set()
         self._fragment_order = 0
+        self._element_orders: dict[str, int] = {}
         self._section_headings: dict[int, TextSection] = {}
         self._zone_stack: list[tuple[str, str]] = []
         self._line_breaks: list[tuple[int | None, int]] = []
@@ -96,7 +107,7 @@ class _TextExtractor(HTMLParser):
             if tag in _IGNORED_TAGS:
                 self._ignored_depth += 1
             return
-        zone = _zone_for(tag, dict(attrs))
+        zone = classify_content_zone(tag, dict(attrs))
         if zone is not None:
             self._zone_stack.append((tag, zone))
         if tag in _IGNORED_TAGS:
@@ -110,10 +121,22 @@ class _TextExtractor(HTMLParser):
             self._boundary("\n")
         elif tag in TEXT_BOUNDARY_TAGS:
             self._boundary()
+        if tag in _GENERIC_BOUNDARY_TAGS:
+            self._generic_boundaries.add(self._length)
         if tag in _FRAGMENT_KINDS:
+            element_order = self._element_orders.get(tag, 0)
+            self._element_orders[tag] = element_order + 1
             self._active_fragments.append(
-                _FragmentBuilder(tag, _FRAGMENT_KINDS[tag], self._fragment_order, self._section,
-                                 self._length, [], self._zone_stack[-1][1] if self._zone_stack else "unknown")
+                _FragmentBuilder(
+                    tag,
+                    _FRAGMENT_KINDS[tag],
+                    self._fragment_order,
+                    self._section,
+                    self._length,
+                    [],
+                    self._zone_stack[-1][1] if self._zone_stack else "unknown",
+                    element_order,
+                )
             )
             self._fragment_order += 1
         if tag == "p":
@@ -145,6 +168,8 @@ class _TextExtractor(HTMLParser):
             if "".join(self._paragraph).strip():
                 self.paragraph_counts[self._section] = self.paragraph_counts.get(self._section, 0) + 1
             self._paragraph = None
+        if tag in _GENERIC_BOUNDARY_TAGS:
+            self._generic_boundaries.add(self._length)
         if tag in TEXT_BOUNDARY_TAGS:
             self._boundary()
         for index in range(len(self._zone_stack) - 1, -1, -1):
@@ -159,15 +184,28 @@ class _TextExtractor(HTMLParser):
         for fragment in self._active_fragments:
             fragment.chunks.append(data)
         self.ranges.append((self._length, self._length + len(data), self._section))
+        self._range_zones.append(self._zone_stack[-1][1] if self._zone_stack else "unknown")
         self.sections.setdefault(self._section, []).append(data)
         if self._paragraph is not None:
             self._paragraph.append(data)
         self._length += len(data)
 
     def finish(self) -> TextExtraction:
+        while self._active_fragments:
+            self._finish_fragment(self._active_fragments[-1].tag)
         if self._paragraph is not None and "".join(self._paragraph).strip():
             self.paragraph_counts[self._section] = self.paragraph_counts.get(self._section, 0) + 1
         text = "".join(self.parts).rstrip()
+        self._add_uncovered_fragments(text)
+        self.fragments.sort(key=lambda fragment: (fragment.char_start, fragment.order))
+        self.fragments = [
+            TextFragment(
+                fragment.kind, order, fragment.section_order, fragment.text,
+                fragment.char_start, fragment.char_end, fragment.tag, fragment.zone,
+                fragment.element_order,
+            )
+            for order, fragment in enumerate(self.fragments)
+        ]
         ranges = tuple(
             (start, min(end, len(text)), section)
             for start, end, section in self.ranges
@@ -190,10 +228,47 @@ class _TextExtractor(HTMLParser):
             for fragment in self._active_fragments:
                 fragment.chunks.append(separator)
             self.ranges.append((self._length, self._length + len(separator), self._section))
+            self._range_zones.append(self._zone_stack[-1][1] if self._zone_stack else "unknown")
             self.sections.setdefault(self._section, []).append(separator)
             if self._paragraph is not None:
                 self._paragraph.append(separator)
             self._length += len(separator)
+
+    def _add_uncovered_fragments(self, text: str) -> None:
+        covered = bytearray(len(text))
+        for fragment in self.fragments:
+            covered[fragment.char_start:fragment.char_end] = b"\x01" * (fragment.char_end - fragment.char_start)
+
+        order = self._fragment_order
+        cursor = 0
+        while cursor < len(text):
+            if covered[cursor]:
+                cursor += 1
+                continue
+            start = cursor
+            while (
+                cursor < len(text)
+                and not covered[cursor]
+                and (cursor == start or cursor not in self._generic_boundaries)
+            ):
+                cursor += 1
+            raw = text[start:cursor]
+            leading = len(raw) - len(raw.lstrip())
+            value = raw.strip()
+            if not value:
+                continue
+            char_start = start + leading
+            char_end = char_start + len(value)
+            range_index = bisect_right([item[0] for item in self.ranges], char_start) - 1
+            zone = self._range_zones[range_index] if range_index >= 0 else "unknown"
+            section_order = self.ranges[range_index][2] if range_index >= 0 else None
+            self.fragments.append(
+                TextFragment(
+                    "generic_text", order, section_order, value, char_start,
+                    char_end, "#text", zone, None,
+                )
+            )
+            order += 1
 
     def _finish_fragment(self, tag: str) -> None:
         for index in range(len(self._active_fragments) - 1, -1, -1):
@@ -211,7 +286,7 @@ class _TextExtractor(HTMLParser):
                 end = start + len(text)
                 self.fragments.append(
                     TextFragment(fragment.kind, fragment.order, fragment.section_order,
-                                 text, start, end, fragment.tag, fragment.zone)
+                                 text, start, end, fragment.tag, fragment.zone, fragment.element_order)
                 )
                 if fragment.kind == "heading" and fragment.section_order is not None:
                     self._section_headings[fragment.section_order] = TextSection(
@@ -228,7 +303,7 @@ class _TextExtractor(HTMLParser):
         return self.parts[index][offset - start]
 
 
-def _zone_for(tag: str, attributes: dict[str, str | None]) -> str | None:
+def classify_content_zone(tag: str, attributes: dict[str, str | None]) -> str | None:
     role = (attributes.get("role") or "").casefold()
     descriptor = " ".join(
         (attributes.get(name) or "").casefold()

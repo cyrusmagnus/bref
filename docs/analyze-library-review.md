@@ -240,5 +240,38 @@ Dateparser используется для locale-aware поиска raw date sp
 - **Dateparser 1.5.1** выбран для локального распознавания raw date/time spans по коду языка страницы через `search_dates()`; используется `STRICT_PARSING=True` и фиксированный `RELATIVE_BASE`. Metadata подтверждает `BSD-3-Clause`, Python `>=3.10`; нормализованные datetime results не сохраняются.
 - **Lingua 2.2.0** (`lingua-language-detector`) выбран для локального page-language detection. Python API: `LanguageDetectorBuilder.from_all_languages().with_minimum_relative_distance(0.25).build()` и `detect_language_of()`. Пакет/модели поставляются вместе; runtime сети и model download нет. Язык сохраняется как `undetermined`, если detector не даёт результата и HTML не объявляет его.
 - **Simplemma 2.0.0** выбран для Unicode-aware tokenization, token normalization/lemmatization, and n-grams там, где пакет содержит словарь языка; используется `simple_tokenizer()` и `lemmatize(..., low_memory=True)`. Список поддержанных лемматизаций берётся из bundled dictionary resources; неподдержанные языки сохраняют detected code, но получают `unsupported_language` operation statuses.
-- Все остальные кандидаты отложены/отклонены по причинам, указанным выше; corpus formulas (TF/DF/IDF, TF-IDF, BM25, PMI, log-likelihood keyness, Jaccard overlap) реализованы стандартной библиотекой, без дополнительного статистического пакета.
-- Пользователь прямо поручил завершить работу без дополнительных согласований; это является основанием выбора и закрывает прежний approval gate. Docker и container runtime не использовались.
+- Статистические corpus formulas (TF/DF/IDF, TF-IDF, BM25, PMI, log-likelihood keyness, Jaccard overlap) остаются на стандартной библиотеке.
+- Пользователь прямо поручил продолжать без дополнительных согласований. Docker и container runtime не использовались.
+
+## Iteration 2 — script-specific word segmentation adapters
+
+PyICU был проверен через `uv pip install --dry-run --only-binary=:all: PyICU`: для текущей Windows/Python 3.12 среды wheel отсутствует; прежняя сборка из исходников также провалилась. Вместо него добавлены локальные language-specific adapters:
+
+| Package | Version | Language | API used | License checked in installed distribution | Runtime data/network |
+|---|---:|---|---|---|---|
+| `jieba` | 0.42.1 | Chinese | `jieba.tokenize(..., HMM=False)` | MIT | bundled dictionary; no runtime network |
+| `tinysegmenter` | 0.4 | Japanese | `TinySegmenter().tokenize()` | BSD | rule-based; no model download |
+| `kiwipiepy` + `kiwipiepy-model` | 0.25.1 / 0.25.0 | Korean | `Kiwi().tokenize()` | Apache-2.0 plus bundled component notices | packaged model; lazy-loaded, no runtime network |
+| `pythainlp` | 5.4.1 | Thai | `word_tokenize(..., engine="newmm")` | Apache-2.0 | bundled dictionary; no runtime network; optional ICU extras are not installed |
+
+`uv add` resolved and built these exact versions on Windows/Python 3.12. Tests verify expected word-level segmentation for one representative fixture per language and direct canonical code-point spans. The adapters are imported lazily; segmentation metadata reports the adapter/version and marks the remaining unsupported scripts as fallback. This is not a claim of universal multilingual segmentation; segmentation quality must be validated on additional native-language corpora before making accuracy claims.
+
+Official/primary API and license references:
+
+- Jieba: https://github.com/fxsjy/jieba
+- TinySegmenter: http://tinysegmenter.tuxfamily.org/ and https://github.com/ikegami-yukino/tiny-segmenter
+- Kiwi: https://github.com/bab2min/kiwipiepy
+- PyThaiNLP newmm implementation/API: https://github.com/PyThaiNLP/pythainlp/blob/dev/pythainlp/tokenize/newmm.py and https://pythainlp.org/docs/5.4/api/tokenize.html
+
+## Iteration 2 — YAKE candidates and fuzzy overlaps
+
+The user's iteration 2 explicitly requests statistical phrase candidates and near-duplicate evidence. The two reviewed libraries were added at pinned versions:
+
+| Package | Version | Role | License / platform evidence | Limitations |
+|---|---:|---|---|---|
+| `yake` | 0.7.3 | Boundary-separated surface-token phrase candidates; score, parameters and reproducible KWIC occurrence IDs are exported. | Installed wheel metadata reports LGPLv3; dependency resolution succeeds on Windows/Python 3.12. | Only runs when YAKE's package contains a stopword file for the page language. Unsupported languages get an explicit status; no `noLang` fallback. Scores are heuristic and lower-is-better, not SEO quality. |
+| `rapidfuzz` | 3.14.7 | Near-duplicate candidate scoring with `fuzz.ratio`; candidates are generated from shared character trigrams and same fragment kind. | MIT metadata; Windows wheel resolved and installed successfully. | Threshold 85, minimum normalized length 16, length ratio 0.8, and high-frequency shingle postings over 500 are excluded. Fuzzy similarity is not semantic equivalence; candidate generation can miss pairs. |
+
+YAKE does not lemmatize or call models. Its stopword language set is checked in the installed distribution at runtime, and its parameters/status are exported. RapidFuzz rows share `statistics/overlaps.jsonl` with SHA-256 exact duplicate rows and expose `comparison_method`, candidate method, threshold, normalization, and limits. Source text is never removed. YAKE introduces its LGPLv3 distribution terms; deployments should review those terms before redistribution.
+
+References: https://github.com/INESCTEC/yake, https://pypi.org/project/yake/, https://rapidfuzz.github.io/RapidFuzz/, https://github.com/rapidfuzz/RapidFuzz/blob/main/LICENSE

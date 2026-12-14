@@ -1,16 +1,18 @@
 import unicodedata
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from hashlib import sha256
+from importlib.metadata import version
 
 import simplemma
 from lingua import LanguageDetectorBuilder
 
-from bref.analyze.document import CanonicalDocument
+from bref.analyze.document import CanonicalDocument, DocumentFragment, build_document
 from bref.analyze.ingest import IngestedPage
 from bref.analyze.structure import StructurePage
-from bref.analyze.text import TextFragment, extract_text
 from bref.fetch.input import SerpSource
 
 
@@ -28,6 +30,18 @@ class SectionMetrics:
 class QueryOccurrence:
     section_order: int | None
     context: str
+    match_type: str = "surface"
+    occurrence_id: str | None = None
+    query_id: str | None = None
+    page_id: str | None = None
+    section_id: str | None = None
+    fragment_id: str | None = None
+    sentence_id: str | None = None
+    token_start: int | None = None
+    token_end: int | None = None
+    document_char_start: int | None = None
+    document_char_end: int | None = None
+    raw_match: str | None = None
 
 
 @dataclass(frozen=True)
@@ -48,6 +62,46 @@ class TokenOccurrence:
     end: int
     sentence_order: int = 0
     block_order: int = 0
+    token_kind: str = "word"
+    document_char_start: int | None = None
+    document_char_end: int | None = None
+    section_id: str | None = None
+    fragment_id: str | None = None
+    zone: str | None = None
+
+
+@dataclass(frozen=True)
+class SourceToken:
+    occurrence_id: str
+    section_order: int | None
+    order: int
+    form: str
+    token_kind: str
+    start: int
+    end: int
+    document_char_start: int | None
+    document_char_end: int | None
+    section_id: str | None
+    fragment_id: str | None
+    zone: str | None
+    context: str
+
+
+@dataclass(frozen=True)
+class KwicOccurrence:
+    occurrence_id: str
+    page_id: str
+    term: str
+    match_type: str
+    raw_match: str
+    context: str
+    section_id: str | None
+    fragment_id: str | None
+    sentence_id: str | None
+    token_start: int
+    token_end: int
+    document_char_start: int
+    document_char_end: int
 
 
 @dataclass(frozen=True)
@@ -63,6 +117,7 @@ class NgramFrequency:
     n: int
     term: str
     count: int
+    representation: str = "surface"
 
 
 @dataclass(frozen=True)
@@ -73,6 +128,8 @@ class TokenQueryMatch:
     occurrences: tuple[QueryOccurrence, ...]
     query_terms: tuple[str, ...] = ()
     match_scope: str = "serp_provenance"
+    unordered_occurrence_count: int = 0
+    unordered_occurrences: tuple[QueryOccurrence, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -100,22 +157,133 @@ class LanguagePage:
     unique_token_count: int | None = None
     lexical_diversity: float | None = None
     tokens: tuple[TokenOccurrence, ...] | None = None
+    source_tokens: tuple[SourceToken, ...] | None = None
     term_frequencies: tuple[TermFrequency, ...] | None = None
     lemma_frequencies: tuple[TermFrequency, ...] | None = None
     ngram_frequencies: tuple[NgramFrequency, ...] | None = None
     token_query_matches: tuple[TokenQueryMatch, ...] | None = None
     language_confidence: float | None = None
     token_offset_basis: str = "normalized_text_within_section"
+    tokenizer_method: str = "unavailable"
+    tokenizer_language: str | None = None
+    tokenizer_version: str | None = None
+    segmentation_quality_status: str = "unavailable"
+    token_unit: str = "unavailable"
 
 
-_MAX_CONTEXTS_PER_QUERY = 5
 _MAX_CONTEXT_LENGTH = 160
+
+
+def find_kwic(
+    page: LanguagePage,
+    term: str,
+    *,
+    representation: str = "surface",
+    document_text: str | None = None,
+) -> tuple[KwicOccurrence, ...]:
+    """Return every exact token-sequence KWIC hit without crossing sentence blocks."""
+    return find_kwic_many(
+        page, (term,), representation=representation, document_text=document_text
+    )[term]
+
+
+def find_kwic_many(
+    page: LanguagePage,
+    terms: Sequence[str],
+    *,
+    representation: str = "surface",
+    document_text: str | None = None,
+) -> dict[str, tuple[KwicOccurrence, ...]]:
+    """Find many exact token phrases while building source indexes only once."""
+    if representation not in {"surface", "lemma"}:
+        raise ValueError("representation must be 'surface' or 'lemma'.")
+    unique_terms = tuple(dict.fromkeys(terms))
+    queries_by_length: dict[int, dict[tuple[str, ...], list[str]]] = {}
+    for term in unique_terms:
+        query_forms = tuple(
+            token.casefold() for token in _tokenize(term, page.language_code)
+            if any(character.isalnum() for character in token)
+        )
+        if not query_forms:
+            raise ValueError("term must contain at least one word or number token.")
+        if representation == "lemma":
+            if not _simplemma_supports_language(page.language_code):
+                return {item: () for item in unique_terms}
+            query_forms = tuple(
+                simplemma.lemmatize(token, page.language_code, low_memory=True).casefold()
+                if any(character.isalpha() for character in token) else token
+                for token in query_forms
+            )
+        queries_by_length.setdefault(len(query_forms), {}).setdefault(query_forms, []).append(term)
+
+    results = {term: [] for term in unique_terms}
+    if not unique_terms or page.tokens is None or page.source_tokens is None:
+        return {term: tuple(matches) for term, matches in results.items()}
+
+    source_by_span = {
+        (token.document_char_start, token.document_char_end): token
+        for token in page.source_tokens
+    }
+    groups: dict[tuple[int | None, int, int], list[TokenOccurrence]] = {}
+    for token in page.tokens:
+        groups.setdefault(
+            (token.section_order, token.block_order, token.sentence_order), []
+        ).append(token)
+
+    for group in groups.values():
+        forms = [
+            (token.form if representation == "surface" else token.lemma or "").casefold()
+            for token in group
+        ]
+        for start_index in range(len(group)):
+            for length, patterns in queries_by_length.items():
+                end_index = start_index + length
+                if end_index > len(group):
+                    continue
+                for term in patterns.get(tuple(forms[start_index:end_index]), ()):
+                    matched = group[start_index:end_index]
+                    first, last = matched[0], matched[-1]
+                    source_token = source_by_span.get((first.document_char_start, first.document_char_end))
+                    if source_token is None or first.document_char_start is None or last.document_char_end is None:
+                        continue
+                    document_start, document_end = first.document_char_start, last.document_char_end
+                    raw_match = (
+                        document_text[document_start:document_end]
+                        if document_text is not None
+                        else " ".join(token.form for token in matched)
+                    )
+                    context = (
+                        _context(document_text, document_start, document_end - document_start)
+                        if document_text is not None else source_token.context
+                    )
+                    identity = (
+                        f"{page.page_id}:{representation}:{term.casefold()}:{document_start}:{document_end}"
+                    )
+                    results[term].append(KwicOccurrence(
+                        occurrence_id=f"kwic:{sha256(identity.encode()).hexdigest()[:20]}",
+                        page_id=page.page_id,
+                        term=term,
+                        match_type=f"{representation}_tokens",
+                        raw_match=raw_match,
+                        context=context,
+                        section_id=first.section_id,
+                        fragment_id=(first.fragment_id if all(token.fragment_id == first.fragment_id for token in matched) else None),
+                        sentence_id=f"{first.section_id}:block:{first.block_order}:sentence:{first.sentence_order}",
+                        token_start=first.order,
+                        token_end=last.order + 1,
+                        document_char_start=document_start,
+                        document_char_end=document_end,
+                    ))
+    return {term: tuple(matches) for term, matches in results.items()}
 def analyze_language(
     pages: Sequence[IngestedPage],
     structures: Sequence[StructurePage],
     documents: Sequence[CanonicalDocument] | None = None,
     research_queries: Sequence[SerpSource] | None = None,
+    max_ngram_size: int = 5,
 ) -> tuple[LanguagePage, ...]:
+    if max_ngram_size < 1:
+        raise ValueError("max_ngram_size must be a positive integer.")
     structures_by_id = {structure.page_id: structure for structure in structures}
     if len(structures_by_id) != len(structures):
         raise ValueError("Structure pages must have unique page IDs.")
@@ -140,26 +308,21 @@ def analyze_language(
             results.append(_unavailable_page(page, query_languages, declared_language, "unavailable"))
             continue
 
-        extracted = (
-            documents_by_id[page.page_id].extraction
-            if documents is not None
-            else extract_text(page.html)
-        )
-        text_by_section = dict(extracted.section_text)
-        line_breaks: dict[int | None, list[int]] = {}
-        for section_order, position in extracted.line_breaks:
-            line_breaks.setdefault(section_order, []).append(position)
+        document = documents_by_id.get(page.page_id) or build_document(page)
+        extracted = document.extraction
         paragraph_counts = dict(extracted.paragraph_counts)
+        section_texts: dict[int | None, str] = {}
+        source_offsets: dict[int | None, tuple[int, ...]] = {}
+        section_ids: dict[int | None, str] = {}
+        for section in document.sections:
+            section_texts[section.order], source_offsets[section.order] = _normalize_with_offsets(
+                document.text[section.char_start:section.char_end], section.char_start
+            )
+            section_ids[section.order] = section.section_id
         section_orders = sorted(
-            set(text_by_section) | set(paragraph_counts),
+            set(section_texts) | set(paragraph_counts),
             key=lambda value: -1 if value is None else value,
         )
-        section_texts = {
-            order: _normalize_section_text(
-                "".join(text_by_section.get(order, ())), line_breaks.get(order, ())
-            )
-            for order in section_orders
-        }
         metrics = tuple(
             SectionMetrics(
                 heading_order=order,
@@ -175,20 +338,48 @@ def analyze_language(
         language_code, language_status, language_method, language_confidence = _identify_language(
             main_text or visible_text, declared_language
         )
+        (
+            tokenizer_method,
+            token_unit,
+            segmentation_quality,
+            tokenizer_version,
+        ) = _segmentation_metadata(visible_text, language_code)
         query_sources = _query_sources(page.sources, research_queries, language_code)
-        query_matches = _match_queries(query_sources, text_by_section)
+        surface_blocks: dict[int | None, list[DocumentFragment]] = {}
+        section_orders_by_id = {section.section_id: section.order for section in document.sections}
+        fragments_by_id = {fragment.fragment_id: fragment for fragment in document.fragments}
+        for fragment in document.fragments:
+            has_nested_block = any(
+                fragments_by_id[child_id].kind in _BLOCK_FRAGMENT_KINDS - {"generic_text"}
+                for child_id in fragment.child_fragment_ids
+                if child_id in fragments_by_id
+            )
+            if fragment.kind in _BLOCK_FRAGMENT_KINDS and not has_nested_block:
+                section_order = section_orders_by_id.get(fragment.section_id)
+                surface_blocks.setdefault(section_order, []).append(fragment)
         lemmatizer_available = _simplemma_supports_language(language_code)
-        fragment_starts = _fragment_starts(section_texts, extracted.fragments)
-        token_occurrences, term_frequencies, lemma_frequencies, ngram_frequencies = (
+        fragment_boundaries = _fragment_boundaries(document, source_offsets)
+        token_occurrences, source_tokens, term_frequencies, lemma_frequencies, ngram_frequencies = (
             _analyze_lexical(
                 section_texts,
                 language_code if lemmatizer_available else None,
-                fragment_starts,
+                fragment_boundaries,
+                source_offsets,
+                section_ids,
+                document.fragments,
+                max_ngram_size,
+                page.page_id,
+                document.text,
+                language_code,
             )
+        )
+        query_matches = _match_queries(
+            page.page_id, document.text, query_sources, surface_blocks, token_occurrences
         )
         token_query_matches = _match_token_queries(
             query_sources, section_texts, token_occurrences,
-            language_code if lemmatizer_available else None,
+            language_code if lemmatizer_available else None, page.page_id, document.text,
+            tokenizer_language_code=language_code,
         )
         token_count = len(token_occurrences) if token_occurrences is not None else None
         if token_occurrences is not None:
@@ -249,10 +440,16 @@ def analyze_language(
                     if token_count else None
                 ),
                 tokens=token_occurrences,
+                source_tokens=source_tokens,
                 term_frequencies=term_frequencies,
                 lemma_frequencies=lemma_frequencies,
                 ngram_frequencies=ngram_frequencies,
                 token_query_matches=token_query_matches,
+                tokenizer_method=tokenizer_method,
+                tokenizer_language=language_code,
+                tokenizer_version=tokenizer_version,
+                segmentation_quality_status=segmentation_quality,
+                token_unit=token_unit,
             )
         )
     return tuple(results)
@@ -332,33 +529,216 @@ def _unsupported_status(language_code: str | None) -> str:
     return "unsupported_language" if language_code is not None else "undetermined"
 
 
-def _normalize_section_text(text: str, line_breaks: Sequence[int]) -> str:
-    parts = []
-    start = 0
-    for position in sorted(set(line_breaks)):
-        parts.append(" ".join(text[start:position].split()))
-        start = position + 1 if text[position:position + 1] == "\n" else position
-    parts.append(" ".join(text[start:].split()))
-    return "\n".join(part for part in parts if part)
+def _normalize_with_offsets(text: str, document_start: int) -> tuple[str, tuple[int, ...]]:
+    normalized: list[str] = []
+    offsets: list[int] = []
+    for index, character in enumerate(text):
+        if character.isspace():
+            if not normalized:
+                continue
+            replacement = "\n" if character in "\r\n" else " "
+            if normalized[-1].isspace():
+                if replacement == "\n":
+                    normalized[-1] = "\n"
+                    offsets[-1] = document_start + index
+            else:
+                normalized.append(replacement)
+                offsets.append(document_start + index)
+        else:
+            normalized.append(character)
+            offsets.append(document_start + index)
+    if normalized and normalized[-1].isspace():
+        normalized.pop()
+        offsets.pop()
+    return "".join(normalized), tuple(offsets)
 
 
-def _tokenize(text: str) -> list[str]:
-    """Use Simplemma's tokenizer, splitting unspaced scripts by grapheme fallback."""
+def _segmentation_metadata(
+    text: str, language_code: str | None
+) -> tuple[str, str, str, str]:
+    adapter = _segmenter_language(text, language_code)
+    if adapter is not None:
+        method, distribution, quality = _SEGMENTER_METADATA[adapter]
+        has_word_script = any(
+            character.isalpha() and not _is_unspaced_script(character) for character in text
+        )
+        unit = "mixed" if has_word_script else "word"
+        status = "mixed_script_word_segmentation" if unit == "mixed" else quality
+        return method, unit, status, version(distribution)
+
+    has_grapheme_fallback = any(_is_unspaced_script(character) for character in text)
+    if not has_grapheme_fallback:
+        return "simplemma.simple_tokenizer", "word", "baseline", version("simplemma")
+    has_word_script = any(
+        character.isalpha() and not _is_unspaced_script(character) for character in text
+    )
+    unit = "mixed" if has_word_script else "grapheme"
+    return "simplemma_with_grapheme_fallback", unit, "fallback", version("simplemma")
+
+
+def _casefold_with_offsets(text: str, offsets: tuple[int, ...]) -> tuple[str, tuple[int, ...]]:
+    folded = []
+    folded_offsets = []
+    for character, offset in zip(text, offsets, strict=True):
+        value = character.casefold()
+        folded.extend(value)
+        folded_offsets.extend([offset] * len(value))
+    return "".join(folded), tuple(folded_offsets)
+
+
+def _build_fragment_indexes(fragments: tuple[DocumentFragment, ...]):
+    grouped = {}
+    for fragment in fragments:
+        grouped.setdefault(fragment.section_id, []).append(fragment)
+    indexes = {}
+    for section_id, items in grouped.items():
+        items.sort(key=lambda item: (item.char_start, -item.char_end))
+        max_ends = []
+        maximum = -1
+        for item in items:
+            maximum = max(maximum, item.char_end)
+            max_ends.append(maximum)
+        indexes[section_id] = (
+            [item.char_start for item in items],
+            items,
+            max_ends,
+        )
+    return indexes
+
+
+def _smallest_containing_fragment(index, start, end):
+    if index is None or start is None or end is None:
+        return None
+    starts, items, max_ends = index
+    position = bisect_right(starts, start) - 1
+    best = None
+    while position >= 0 and max_ends[position] >= end:
+        fragment = items[position]
+        if fragment.char_end >= end and (
+            best is None
+            or fragment.char_end - fragment.char_start < best.char_end - best.char_start
+        ):
+            best = fragment
+        position -= 1
+    return best
+
+
+_SEGMENTER_METADATA = {
+    "zh": ("jieba.tokenize", "jieba", "dictionary_word_segmentation"),
+    "ja": ("tinysegmenter.TinySegmenter.tokenize", "tinysegmenter", "rule_word_segmentation"),
+    "ko": ("kiwipiepy.Kiwi.tokenize", "kiwipiepy", "model_word_segmentation"),
+    "th": ("pythainlp.newmm", "pythainlp", "dictionary_word_segmentation"),
+}
+
+
+def _segmenter_language(text: str, language_code: str | None) -> str | None:
+    language = (language_code or "").split("-")[0].lower()
+    if language in _SEGMENTER_METADATA:
+        return language
+    if language_code:
+        return None
+    if any(0x0E00 <= ord(character) <= 0x0E7F for character in text):
+        return "th"
+    if any(0x1100 <= ord(character) <= 0x11FF or 0xAC00 <= ord(character) <= 0xD7AF for character in text):
+        return "ko"
+    if any(0x3040 <= ord(character) <= 0x30FF or 0x31F0 <= ord(character) <= 0x31FF for character in text):
+        return "ja"
+    if any(0x3400 <= ord(character) <= 0x9FFF or 0xF900 <= ord(character) <= 0xFAFF for character in text):
+        return "zh"
+    return None
+
+
+@lru_cache(maxsize=1)
+def _kiwi():
+    from kiwipiepy import Kiwi
+
+    return Kiwi()
+
+
+def _tokenize_with_offsets(text: str, language_code: str | None) -> list[tuple[str, int, int]]:
+    adapter = _segmenter_language(text, language_code)
+    if adapter == "zh":
+        import jieba
+
+        return [
+            (word, start, end)
+            for word, start, end in jieba.tokenize(text, HMM=False)
+            if word and not word.isspace()
+        ]
+    if adapter == "ja":
+        from tinysegmenter import TinySegmenter
+
+        return _align_tokens(text, TinySegmenter().tokenize(text))
+    if adapter == "ko":
+        return [
+            (text[start:end], start, end)
+            for token in _kiwi().tokenize(text)
+            for start, end in _split_whitespace_spans(text, token.start, token.start + token.len)
+        ]
+    if adapter == "th":
+        from pythainlp.tokenize import word_tokenize
+
+        return _align_tokens(
+            text, word_tokenize(text, engine="newmm", keep_whitespace=False)
+        )
+    return _align_tokens(text, _grapheme_fallback_tokens(text))
+
+
+def _align_tokens(text: str, forms: Sequence[str]) -> list[tuple[str, int, int]]:
+    cursor = 0
+    aligned = []
+    for form in forms:
+        if not form or form.isspace():
+            continue
+        while cursor < len(text) and not text.startswith(form, cursor):
+            cursor += 1
+        if cursor < len(text):
+            end = cursor + len(form)
+            aligned.append((form, cursor, end))
+            cursor = end
+    return aligned
+
+
+def _split_whitespace_spans(text: str, start: int, end: int) -> list[tuple[int, int]]:
+    spans = []
+    cursor = start
+    while cursor < end:
+        while cursor < end and text[cursor].isspace():
+            cursor += 1
+        token_start = cursor
+        while cursor < end and not text[cursor].isspace():
+            cursor += 1
+        if token_start < cursor:
+            spans.append((token_start, cursor))
+    return spans
+
+
+def _tokenize(text: str, language_code: str | None = None) -> list[str]:
+    """Use a script-aware word segmenter, labeled grapheme fallback otherwise."""
+    return [form for form, _, _ in _tokenize_with_offsets(text, language_code)]
+
+
+def _grapheme_fallback_tokens(text: str) -> list[str]:
     tokens = []
     for token in simplemma.simple_tokenizer(text):
-        if not any(_is_unspaced_script(character) for character in token):
-            tokens.append(token)
-            continue
-        cluster = ""
+        word = []
         for character in token:
-            if unicodedata.combining(character) and cluster:
-                cluster += character
+            if unicodedata.combining(character):
+                if word:
+                    word[-1] += character
+                elif tokens:
+                    tokens[-1] += character
+                else:
+                    word.append(character)
+            elif _is_unspaced_script(character):
+                if word:
+                    tokens.append("".join(word))
+                    word = []
+                tokens.append(character)
             else:
-                if cluster:
-                    tokens.append(cluster)
-                cluster = character
-        if cluster:
-            tokens.append(cluster)
+                word.append(character)
+        if word:
+            tokens.append("".join(word))
     return tokens
 
 
@@ -375,47 +755,60 @@ def _is_unspaced_script(character: str) -> bool:
     )
 
 
-def _fragment_starts(
-    section_texts: dict[int | None, str], fragments: Sequence[TextFragment]
+_BLOCK_FRAGMENT_KINDS = {
+    "heading", "paragraph", "list_item", "table_cell", "table_header", "quote",
+    "definition_term", "definition", "caption", "preformatted_text", "generic_text",
+}
+
+
+def _fragment_boundaries(
+    document: CanonicalDocument, source_offsets: dict[int | None, tuple[int, ...]]
 ) -> dict[int | None, tuple[int, ...]]:
-    starts: dict[int | None, list[int]] = {}
-    cursors: dict[int | None, int] = {}
-    for fragment in fragments:
-        text = " ".join(fragment.text.split())
-        section = fragment.section_order
-        section_text = section_texts.get(section, "")
-        position = section_text.find(text, cursors.get(section, 0))
-        if position < 0 and text:
-            position = section_text.find(text)
-        if position < 0:
+    boundaries: dict[int | None, set[int]] = {}
+    sections_by_id = {section.section_id: section.order for section in document.sections}
+    for fragment in document.fragments:
+        if fragment.kind not in _BLOCK_FRAGMENT_KINDS:
             continue
-        starts.setdefault(section, []).append(position)
-        cursors[section] = position + len(text)
-    return {section: tuple(sorted(set(values))) for section, values in starts.items()}
+        section_order = sections_by_id.get(fragment.section_id)
+        offsets = source_offsets.get(section_order, ())
+        position = bisect_left(offsets, fragment.char_start)
+        if position < len(offsets):
+            boundaries.setdefault(section_order, set()).add(position)
+    return {section: tuple(sorted(values)) for section, values in boundaries.items()}
 
 
 def _analyze_lexical(
     section_texts: dict[int | None, str],
     language_code: str | None,
-    fragment_starts: dict[int | None, tuple[int, ...]],
+    fragment_boundaries: dict[int | None, tuple[int, ...]],
+    source_offsets: dict[int | None, tuple[int, ...]],
+    section_ids: dict[int | None, str],
+    fragments: tuple[DocumentFragment, ...],
+    max_ngram_size: int,
+    page_id: str,
+    document_text: str,
+    tokenizer_language_code: str | None = None,
 ) -> tuple[
     tuple[TokenOccurrence, ...],
+    tuple[SourceToken, ...],
     tuple[TermFrequency, ...],
     tuple[TermFrequency, ...],
     tuple[NgramFrequency, ...],
 ]:
     tokens = []
+    source_tokens = []
+    fragment_indexes = _build_fragment_indexes(fragments)
     for section_order, text in section_texts.items():
         cursor = 0
         sentence_order = 0
         block_order = 0
         next_boundary = 0
-        boundaries = fragment_starts.get(section_order, ())
+        boundaries = fragment_boundaries.get(section_order, ())
+        offsets = source_offsets.get(section_order, ())
         previous_end = 0
-        for form in _tokenize(text):
-            start = text.find(form, cursor)
-            if start < 0:
-                continue
+        for form, start, cursor in _tokenize_with_offsets(
+            text, tokenizer_language_code or language_code
+        ):
             while next_boundary < len(boundaries) and start >= boundaries[next_boundary]:
                 block_order += 1
                 sentence_order = 0
@@ -424,22 +817,62 @@ def _analyze_lexical(
                 sentence_order += 1
             cursor = start + len(form)
             previous_end = cursor
-            if not any(character.isalpha() for character in form):
+            has_alphanumeric = any(character.isalnum() for character in form)
+            has_letters = any(character.isalpha() for character in form)
+            categories = [unicodedata.category(character) for character in form]
+            token_kind = (
+                "alphanumeric" if has_letters and any(character.isdigit() for character in form)
+                else "word" if has_letters
+                else "number" if has_alphanumeric
+                else "currency" if "Sc" in categories
+                else "punctuation" if categories and all(category.startswith("P") for category in categories)
+                else "symbol"
+            )
+            document_start = offsets[start] if start < len(offsets) else None
+            document_end = offsets[cursor - 1] + 1 if cursor and cursor <= len(offsets) else None
+            fragment = _smallest_containing_fragment(
+                fragment_indexes.get(section_ids.get(section_order)),
+                document_start,
+                document_end,
+            )
+            source_context = (
+                document_text[max(0, document_start - 40):min(len(document_text), document_end + 40)]
+                if document_start is not None and document_end is not None
+                else form
+            )
+            source_tokens.append(SourceToken(
+                f"{page_id}:token:{len(source_tokens)}",
+                section_order,
+                len(source_tokens),
+                form,
+                token_kind,
+                start,
+                cursor,
+                document_start,
+                document_end,
+                section_ids.get(section_order),
+                fragment.fragment_id if fragment else None,
+                fragment.zone if fragment else None,
+                source_context,
+            ))
+            if not has_alphanumeric:
                 if any(character in ".!?。！？" for character in form):
                     sentence_order += 1
                 continue
             lemma = (
                 simplemma.lemmatize(form, language_code, low_memory=True)
-                if language_code is not None else None
+                if has_letters and language_code is not None else None
             )
             tokens.append(TokenOccurrence(
                 section_order, len(tokens), form, lemma, start, cursor,
-                sentence_order, block_order,
+                sentence_order, block_order, token_kind, document_start, document_end,
+                section_ids.get(section_order), fragment.fragment_id if fragment else None,
+                fragment.zone if fragment else None,
             ))
 
     term_counts: Counter[tuple[int | None, str]] = Counter()
     lemma_counts: Counter[tuple[int | None, str]] = Counter()
-    ngram_counts: Counter[tuple[int | None, int, str]] = Counter()
+    ngram_counts: Counter[tuple[int | None, int, str, str]] = Counter()
     words_by_section: dict[int | None, list[TokenOccurrence]] = {}
     for token in tokens:
         term_counts[(token.section_order, token.form)] += 1
@@ -451,16 +884,25 @@ def _analyze_lexical(
         for word in words:
             sentences.setdefault((word.block_order, word.sentence_order), []).append(word)
         for sentence in sentences.values():
-            lemmas = [(word.lemma or word.form).casefold() for word in sentence]
-            for size in range(1, 4):
-                for index in range(len(lemmas) - size + 1):
-                    ngram_counts[(section_order, size, " ".join(lemmas[index : index + size]))] += 1
+            surfaces = [word.form.casefold() for word in sentence]
+            lemmas = [word.lemma.casefold() if word.lemma is not None else None for word in sentence]
+            for size in range(1, max_ngram_size + 1):
+                for index in range(len(sentence) - size + 1):
+                    surface_phrase = " ".join(surfaces[index : index + size])
+                    ngram_counts[(section_order, size, surface_phrase, "surface")] += 1
+                    lemma_phrase = lemmas[index : index + size]
+                    if all(term is not None for term in lemma_phrase):
+                        ngram_counts[(section_order, size, " ".join(lemma_phrase), "lemma")] += 1
 
     return (
         tuple(tokens),
+        tuple(source_tokens),
         tuple(TermFrequency(section, term, count) for (section, term), count in term_counts.items()),
         tuple(TermFrequency(section, term, count) for (section, term), count in lemma_counts.items()),
-        tuple(NgramFrequency(section, size, term, count) for (section, size, term), count in ngram_counts.items()),
+        tuple(
+            NgramFrequency(section, size, term, count, representation)
+            for (section, size, term, representation), count in ngram_counts.items()
+        ),
     )
 
 
@@ -469,6 +911,9 @@ def _match_token_queries(
     section_texts: dict[int | None, str],
     tokens: tuple[TokenOccurrence, ...],
     language_code: str | None,
+    page_id: str,
+    document_text: str,
+    tokenizer_language_code: str | None = None,
 ) -> tuple[TokenQueryMatch, ...]:
     tokens_by_section: dict[int | None, list[TokenOccurrence]] = {}
     for token in tokens:
@@ -476,34 +921,123 @@ def _match_token_queries(
     results = []
     for source, scope in sources:
         query_forms = [
-            token for token in _tokenize(source.query)
-            if any(character.isalpha() for character in token)
+            token for token in _tokenize(
+                source.query, tokenizer_language_code or language_code
+            )
+            if any(character.isalnum() for character in token)
         ]
         normalized_query = [token.casefold() for token in query_forms]
         normalized_lemmas = (
-            [simplemma.lemmatize(token, language_code, low_memory=True).casefold() for token in query_forms]
+            [
+                simplemma.lemmatize(token, language_code, low_memory=True).casefold()
+                if any(character.isalpha() for character in token) else token.casefold()
+                for token in query_forms
+            ]
             if language_code is not None else []
         )
-        exact_count = lemma_count = 0
+        exact_count = lemma_count = unordered_count = 0
         contexts = []
+        unordered_contexts = []
         for section_order, section_tokens in tokens_by_section.items():
-            forms = [token.form.casefold() for token in section_tokens]
-            lemmas = [token.lemma.casefold() for token in section_tokens if token.lemma is not None]
-            exact_count += _phrase_occurrences(forms, normalized_query)
-            for index in _phrase_positions(lemmas, normalized_lemmas):
-                lemma_count += 1
-                if len(contexts) < _MAX_CONTEXTS_PER_QUERY:
-                    start = section_tokens[index].start
-                    end = section_tokens[index + len(normalized_lemmas) - 1].end
-                    contexts.append(QueryOccurrence(section_order, _context(section_texts[section_order], start, end - start)))
+            groups: dict[tuple[int, int], list[TokenOccurrence]] = {}
+            for token in section_tokens:
+                groups.setdefault((token.block_order, token.sentence_order), []).append(token)
+            for group_tokens in groups.values():
+                forms = [token.form.casefold() for token in group_tokens]
+                exact_positions = _phrase_positions(forms, normalized_query)
+                exact_count += len(exact_positions)
+                for index in exact_positions:
+                    contexts.append(_token_query_occurrence(
+                        page_id, source, "exact_token", len(contexts), section_order,
+                        section_texts[section_order], document_text, group_tokens, index,
+                        len(normalized_query),
+                    ))
+                lemmas = [
+                    token.lemma.casefold() if token.lemma is not None else token.form.casefold()
+                    for token in group_tokens
+                ]
+                for index in _phrase_positions(lemmas, normalized_lemmas):
+                    lemma_count += 1
+                    contexts.append(_token_query_occurrence(
+                        page_id, source, "exact_lemma", len(contexts), section_order,
+                        section_texts[section_order], document_text, group_tokens, index,
+                        len(normalized_lemmas),
+                    ))
+                query_window = Counter(normalized_query)
+                for index in range(len(forms) - len(normalized_query) + 1):
+                    window = forms[index:index + len(normalized_query)]
+                    if window != normalized_query and Counter(window) == query_window:
+                        unordered_count += 1
+                        unordered_contexts.append(_token_query_occurrence(
+                            page_id,
+                            source,
+                            "unordered_token_window",
+                            len(contexts) + len(unordered_contexts),
+                            section_order,
+                            section_texts[section_order],
+                            document_text,
+                            group_tokens,
+                            index,
+                            len(normalized_query),
+                        ))
         results.append(
             TokenQueryMatch(
                 source, exact_count, lemma_count, tuple(contexts),
                 tuple(normalized_lemmas if language_code is not None else normalized_query),
                 scope,
+                unordered_count,
+                tuple(unordered_contexts),
             )
         )
     return tuple(results)
+
+
+def _token_query_occurrence(
+    page_id: str,
+    source: SerpSource,
+    match_type: str,
+    ordinal: int,
+    section_order: int | None,
+    section_text: str,
+    document_text: str,
+    tokens: list[TokenOccurrence],
+    start: int,
+    width: int,
+) -> QueryOccurrence:
+    matched = tokens[start:start + width]
+    first, last = matched[0], matched[-1]
+    document_start = first.document_char_start
+    document_end = last.document_char_end
+    fragment_id = first.fragment_id if all(item.fragment_id == first.fragment_id for item in matched) else None
+    query_id = _query_id(source)
+    sentence_id = (
+        f"{first.section_id}:block:{first.block_order}:sentence:{first.sentence_order}"
+    )
+    return QueryOccurrence(
+        section_order=section_order,
+        context=_context(section_text, first.start, last.end - first.start),
+        match_type=match_type,
+        occurrence_id=f"{query_id}:occurrence:{ordinal}",
+        query_id=query_id,
+        page_id=page_id,
+        section_id=first.section_id,
+        fragment_id=fragment_id,
+        sentence_id=sentence_id,
+        token_start=first.order,
+        token_end=last.order + 1,
+        document_char_start=document_start,
+        document_char_end=document_end,
+        raw_match=document_text[document_start:document_end]
+        if document_start is not None and document_end is not None else None,
+    )
+
+
+def _query_id(source: SerpSource) -> str:
+    identity = "\x1f".join((
+        source.cluster_id, " ".join(source.query.casefold().split()),
+        source.geo or "", source.language or "",
+    ))
+    return f"query:{sha256(identity.encode('utf-8')).hexdigest()[:20]}"
 
 
 def _phrase_occurrences(values: list[str], phrase: list[str]) -> int:
@@ -542,7 +1076,11 @@ def _query_sources(
 
 
 def _match_queries(
-    sources: tuple[tuple[SerpSource, str], ...], text_by_section: dict[int | None, list[str]]
+    page_id: str,
+    document_text: str,
+    sources: tuple[tuple[SerpSource, str], ...],
+    text_by_section: dict[int | None, list[DocumentFragment]],
+    tokens: tuple[TokenOccurrence, ...],
 ) -> tuple[QueryMatch, ...]:
     matches = []
     for source, scope in sources:
@@ -550,24 +1088,54 @@ def _match_queries(
         occurrences = []
         occurrence_count = 0
         if query:
-            for section_order, chunks in text_by_section.items():
-                text = _normalize_text("".join(chunks))
-                folded_text = text.casefold()
-                start = 0
-                while (position := folded_text.find(query, start)) >= 0:
-                    end = position + len(query)
-                    left_boundary = position == 0 or not _is_word_character(folded_text[position - 1])
-                    right_boundary = end == len(folded_text) or not _is_word_character(folded_text[end])
-                    if left_boundary and right_boundary:
-                        occurrence_count += 1
-                    if left_boundary and right_boundary and len(occurrences) < _MAX_CONTEXTS_PER_QUERY:
-                        occurrences.append(
-                            QueryOccurrence(
-                                section_order,
-                                _context(text, position, len(query)),
-                            )
-                        )
-                    start = position + len(query)
+            for section_order, blocks in text_by_section.items():
+                for block in blocks:
+                    line_offset = 0
+                    for line in block.text.splitlines(keepends=True) or [block.text]:
+                        visible_line = line.rstrip("\r\n")
+                        text, offsets = _normalize_with_offsets(visible_line, block.char_start + line_offset)
+                        folded_text, folded_offsets = _casefold_with_offsets(text, offsets)
+                        start = 0
+                        while (position := folded_text.find(query, start)) >= 0:
+                            end = position + len(query)
+                            left_boundary = position == 0 or not _is_word_character(folded_text[position - 1])
+                            right_boundary = end == len(folded_text) or not _is_word_character(folded_text[end])
+                            if left_boundary and right_boundary:
+                                occurrence_count += 1
+                                document_start = folded_offsets[position]
+                                document_end = folded_offsets[end - 1] + 1
+                                matching_tokens = [
+                                    token for token in tokens
+                                    if token.document_char_start is not None
+                                    and token.document_char_end is not None
+                                    and document_start <= token.document_char_start
+                                    and token.document_char_end <= document_end
+                                ]
+                                query_id = _query_id(source)
+                                ordinal = len(occurrences)
+                                first_token = matching_tokens[0] if matching_tokens else None
+                                last_token = matching_tokens[-1] if matching_tokens else None
+                                local_start = document_start - block.char_start
+                                occurrences.append(QueryOccurrence(
+                                    section_order=section_order,
+                                    context=_context(block.text, local_start, document_end - document_start),
+                                    match_type="case_insensitive_surface",
+                                    occurrence_id=f"{query_id}:occurrence:{ordinal}",
+                                    query_id=query_id,
+                                    page_id=page_id,
+                                    section_id=block.section_id,
+                                    fragment_id=block.fragment_id,
+                                    sentence_id=(
+                                        f"{block.fragment_id}:sentence:{sum(character in '.!?。！？' for character in document_text[block.char_start:document_start])}"
+                                    ),
+                                    token_start=first_token.order if first_token else None,
+                                    token_end=last_token.order + 1 if last_token else None,
+                                    document_char_start=document_start,
+                                    document_char_end=document_end,
+                                    raw_match=document_text[document_start:document_end],
+                                ))
+                            start = position + len(query)
+                        line_offset += len(line)
         matches.append(QueryMatch(source, occurrence_count, tuple(occurrences), scope))
     return tuple(matches)
 

@@ -5,11 +5,18 @@ description = "CLI for competitor content research"
 requires-python = ">=3.12"
 dependencies = [
     "dateparser==1.5.1",
+    "jieba==0.42.1",
+    "kiwipiepy==0.25.1",
     "lingua-language-detector==2.2.0",
+    "pythainlp==5.4.1",
     "pyyaml>=6.0.4",
+    "rapidfuzz==3.14.7",
     "seleniumbase==4.60.2",
     "simplemma==2.0.0",
+    "tinysegmenter==0.4",
+    "tldextract==5.4.0",
     "typer>=0.29.3",
+    "yake==0.7.3",
 ]
 
 [project.scripts]
