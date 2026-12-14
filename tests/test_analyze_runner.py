@@ -1,0 +1,72 @@
+import json
+
+from bref.analyze.runner import run_analysis
+
+
+def test_runs_local_analysis_pipeline_and_exports_all_available_evidence(tmp_path):
+    report_dir = tmp_path / "reports" / "sample"
+    report_dir.mkdir(parents=True)
+    html_path = tmp_path / "data" / "html" / "page.html"
+    html_path.parent.mkdir(parents=True)
+    html = "<html lang='pl'><head><title>Promocja</title></head><body><h1>Casino bonus</h1><p>Cena 20 zł.</p></body></html>"
+    html_path.write_text(html, encoding="utf-8")
+    manifest_path = report_dir / "fetch.json"
+    manifest = {
+        "input": "serp.json",
+        "pages": [{
+            "url": "https://example.com/",
+            "final_url": "https://example.com/",
+            "html_path": "data/html/page.html",
+            "sources": [{
+                "cluster_id": "cluster-a", "query": "casino bonus", "geo": "pl",
+                "language": "pl", "serp_page": 1, "serp_rank": 1,
+            }],
+            "status": "success", "attempts": 1, "error": None,
+        }],
+        "summary": {"total": 1},
+    }
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    manifest_before = manifest_path.read_bytes()
+    html_before = html_path.read_bytes()
+
+    manifest_out = run_analysis(manifest_path, tmp_path)
+
+    output = report_dir / "analysis"
+    assert manifest_out == output / "analysis.json"
+    assert {path.name for path in output.iterdir()} == {
+        "analysis.json", "pages.jsonl", "structure.jsonl", "language.jsonl",
+        "facts.jsonl", "corpus.json",
+    }
+    pages = [json.loads(line) for line in (output / "pages.jsonl").read_text(encoding="utf-8").splitlines()]
+    language = json.loads((output / "language.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    corpus = json.loads((output / "corpus.json").read_text(encoding="utf-8"))
+    assert pages[0]["title"] == "Promocja"
+    assert pages[0]["language_status"] == "declared"
+    assert language["query_matches"][0]["occurrence_count"] == 1
+    assert dict(corpus["operation_statuses"])["lexical_statistics"] == "computed"
+    assert corpus["term_statistics"]
+    assert corpus["query_relevance"]
+    assert manifest_path.read_bytes() == manifest_before
+    assert html_path.read_bytes() == html_before
+
+
+def test_uses_explicit_output_directory(tmp_path):
+    report_dir = tmp_path / "reports" / "sample"
+    report_dir.mkdir(parents=True)
+    html_dir = tmp_path / "data" / "html"
+    html_dir.mkdir(parents=True)
+    (html_dir / "page.html").write_text("<html><body>Text</body></html>", encoding="utf-8")
+    manifest_path = report_dir / "fetch.json"
+    manifest_path.write_text(json.dumps({
+        "input": "serp.json", "summary": {"total": 1},
+        "pages": [{
+            "url": "https://example.com/", "final_url": None,
+            "html_path": "data/html/page.html", "sources": [],
+            "status": "success", "attempts": 1, "error": None,
+        }],
+    }), encoding="utf-8")
+    output = tmp_path / "custom-analysis"
+
+    result = run_analysis(manifest_path, tmp_path, output)
+
+    assert result == output / "analysis.json"

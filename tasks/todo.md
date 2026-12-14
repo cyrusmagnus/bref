@@ -1,107 +1,67 @@
-# SERP V1 Task List
+# Analyze V1 Task List — `analyze-ingest`
 
-## Phase 1: Foundation
+This checklist covers the first approved module and the cross-cutting library review. Analyze V1 remains one release with the full module set in `spec/capability-map.md`; specs and implementation plans for downstream modules are handled in dependency order.
 
-### Task 1: Initialize the `uv` Python package and CLI entry points — DONE
+## Phase 1: Official documentation and library-fit review
 
-**Description:** Establish the package layout, dependency metadata/lockfile, test setup, and top-level/`serp` help commands.
+- [x] Task 1: Review language-detection documentation — GlotLID, fasttext-turbo, fast-langdetect, Lingua.
+  - Acceptance: Each candidate has official docs, API/use, language and mixed/short-text coverage, offline/model requirements, Python/license/maintenance/dependency notes, and keep/defer/reject rationale in `docs/analyze-library-review.md`.
+  - Verify: Every package is accounted for; links point to primary project docs/repositories and package metadata where applicable.
 
-**Acceptance criteria:**
-- [x] Project dependencies and entry points are managed by `uv`.
-- [x] `uv run python -m bref --help` and `uv run python -m bref serp --help` succeed without an API key.
-- [x] A minimal pytest test runs via `uv run pytest`.
+- [x] Task 2: Review Unicode/tokenization/lemmatization documentation — ftfy, regex, PyICU, Simplemma, Sentencex, stopwordsiso.
+  - Acceptance: Each candidate's supported scripts/languages, useful API, data requirements, compatibility, license, maintenance, cost, overlap, and recommendation are recorded.
+  - Verify: Compare each candidate's documented role against the Analyze V1 requirements; do not install packages as part of research.
 
-**Verification:** Passed `uv sync`, `uv run pytest`, and both help commands.
+- [x] Task 3: Review HTML-structure/extraction documentation — Selectolax, Extruct, Trafilatura, tldextract.
+  - Acceptance: Document extraction coverage, preservation/loss risks, HTML/language limitations, offline operation, compatibility, license, maintenance, dependency cost, and recommendation for each.
+  - Verify: Each recommendation identifies a concrete Analyze module and avoids duplicate extraction paths.
 
-**Dependencies:** None.
+- [x] Task 4: Review lexical/keyword/relevance documentation — scikit-learn, BM25S, YAKE, pyahocorasick.
+  - Acceptance: Document relevant APIs, tokenizer assumptions, language limitations, compatibility, license, maintenance, cost, overlap, and keep/defer/reject decision for each.
+  - Verify: No tool is treated as evidence of Google's internal ranking signals; documented measurements remain descriptive.
 
-**Files likely touched:** `pyproject.toml`, `uv.lock`, `src/bref/__init__.py`, `src/bref/__main__.py`, `tests/test_cli.py`.
+- [x] Task 5: Review corpus/statistics documentation — NLTK, SciPy, NumPy, Kitconc, tmtoolkit.
+  - Acceptance: Document the relevant collocation/KWIC/PMI/keyness/statistics APIs, corpora/data requirements, language constraints, compatibility, license, maintenance, cost, overlap, and recommendation for each.
+  - Verify: Corpus measures are separated from semantic claims; distinguish built-in capabilities from the functionality we actually need.
 
-**Estimated scope:** Medium (5 files).
+- [x] Task 6: Review facts/readability/lexical-diversity documentation — Dateparser, Babel, Pint, Textstat, LexicalRichness.
+  - Acceptance: Document localization/language support, useful measures, normalization ambiguity/formula limits, compatibility, license, maintenance, dependency cost, and recommendation for each.
+  - Verify: Do not recommend unsupported readability formulas for a language; preserve raw values and context.
 
-### Task 2: Define and validate the SERP YAML configuration and CLI overrides — DONE
+- [x] Task 7: Review overlap/graph/aggregation/validation/serialization documentation — RapidFuzz, Datasketch, NetworkX, Polars, Pydantic, orjson.
+  - Acceptance: Document relevant APIs, workload fit, compatibility, license, maintenance, dependency cost, standard-library alternatives, and recommendation for each.
+  - Verify: Separate statistical co-occurrence graphs from semantic graphs; do not add a vector database or embeddings.
 
-**Description:** Implement the config model/parser, request-level geo/language inheritance, default result count, CLI options and YAML-wins conflict warnings.
+- [x] Task 8: Review official Python documentation for relevant standard-library APIs — asyncio, concurrent.futures, multiprocessing, logging, time.perf_counter, hashlib, json, decimal, sqlite3.
+  - Acceptance: Record which APIs apply to which workloads and the I/O-bound vs CPU-bound distinction in `docs/analyze-library-review.md`.
+  - Verify: Do not choose an async/concurrency mechanism before workload classification and representative measurements.
 
-**Acceptance criteria:**
-- [x] Validates article, clusters, query text and optional settings before any API call.
-- [x] Applies global defaults and per-query overrides; defaults to 30 results.
-- [x] When CLI conflicts with YAML, YAML wins and a warning is emitted.
+### Checkpoint: Library evidence
 
-**Verification:** Passed `uv run pytest tests/test_config.py tests/test_cli.py -q`.
+- [x] All candidate packages from the supplied context have documented evidence and a use/defer/reject decision.
+- [x] A candidate is not added solely because it appeared in the pool; value, overlap, language support, compatibility, license, maintenance, and runtime/model cost are considered.
+- [x] The user's direct instruction to proceed without further approval authorizes the recorded Lingua/Simplemma selection.
 
-**Dependencies:** Task 1.
+## Phase 2: `analyze-ingest`
 
-**Files likely touched:** `src/bref/serp/config.py`, `src/bref/serp/cli.py`, `tests/test_config.py`, `config.example.yml`.
+- [x] Task 9: Add offline tests for manifest and HTML ingestion.
+  - Acceptance: Cover valid/invalid manifest shapes, all provenance fields, failed Fetch records, exact-URL stable IDs, missing/unreadable HTML isolation, path traversal/symlink escapes, and source-file immutability.
+  - Verify: `uv run pytest tests/test_analyze_ingest.py -q` fails for missing behavior before implementation and passes after it; tests use only temporary fixtures.
 
-**Estimated scope:** Small (4 files).
+- [x] Task 10: Implement typed ingest records and the Fetch-manifest reader.
+  - Acceptance: Validate the manifest; resolve paths from project root and constrain them to `data/html/`; load successful HTML unchanged; preserve fetch failures and page-local read errors without aborting unrelated pages.
+  - Verify: `uv run pytest tests/test_analyze_ingest.py -q`; confirm the original SERP, Fetch manifest, and HTML files are unchanged.
 
-## Checkpoint: Foundation
-- [ ] `uv run pytest` passes.
-- [ ] SERP help works without credentials.
-- [ ] Review example config and precedence behavior.
+### Checkpoint: Ingestion contract
 
-## Phase 2: SERP flow
+- [x] Module tests pass without network access or browser startup.
+- [x] Every page and source relationship is preserved, including failed pages.
+- [x] Files outside `data/html/` cannot be read through a crafted manifest path.
+- [x] Human approved the module implementation plan before implementation.
+- [ ] Run the symlink-escape test on a host that permits symlink creation; this Windows host returned WinError 1314, so the test is present but skipped here.
 
-### Task 3: Query Serper.dev and normalize per-query results — DONE
+## Analyze V1 completion
 
-**Description:** Add the Serper.dev HTTP adapter and paginate each query, preserving query identity, geo/language, page data, result positions, URLs, and available source fields.
-
-**Acceptance criteria:**
-- [x] Requests pages covering the target rank range (`ceil(num_results/10)`); no automatic retries.
-- [x] Preserves required provenance and source fields in the output representation.
-- [x] Counts actual Serper.dev calls.
-
-**Verification:** Passed pagination and error/no-retry tests via `uv run pytest tests/test_serp.py -q`; live query requested the first 30 positions across 3 pages; Serper.dev returned 23 organic rows, including only 3 on page 2.
-
-**Dependencies:** Task 2.
-
-**Files likely touched:** `src/bref/serp/client.py`, `src/bref/serp/runner.py`, `src/bref/serp/models.py`, `tests/test_serp.py`.
-
-**Estimated scope:** Small (4 files).
-
-### Task 4: Write report output safely and handle errors — DONE
-
-**Description:** Implement JSON serialization, default safe report naming, output directory replacement, CLI orchestration, and clear nonzero error exits.
-
-**Acceptance criteria:**
-- [x] Writes UTF-8 JSON with Unicode preserved and includes actual API call count.
-- [x] Uses the configured output or `reports/<safe-first-query>/`; replaces owned report folders without prompting.
-- [x] Missing key, invalid config, and Serper.dev errors produce understandable stderr messages and nonzero exit; API errors are not retried.
-
-**Verification:** Passed full offline suite via `uv run pytest -q` (18 tests), including CLI tests with a fake client. Live Serper.dev pagination returned 23 organic rows across 3 pages for the first 30 positions; page 2 returned only 3 rows.
-
-**Dependencies:** Tasks 2 and 3.
-
-**Files likely touched:** `src/bref/serp/output.py`, `src/bref/serp/cli.py`, `src/bref/__main__.py`, `tests/test_output.py`, `tests/test_cli.py`.
-
-**Estimated scope:** Medium (5 files).
-
-## Checkpoint: SERP flow
-- [ ] Tests cover multiple clusters, one call per query, API errors/no retries, report overwrite, and request count.
-- [ ] CLI path is verifiable without network access or credentials.
-- [ ] Human reviews the generated JSON contract.
-
-## Phase 3: Usability
-
-### Task 5: Document configuration, environment, commands, and SERP artifact — DONE
-
-**Description:** Add concise usage documentation matching the implemented CLI and output contract.
-
-**Acceptance criteria:**
-- [x] Documents `uv` setup, `SERPAPI_API_KEY`, YAML example, CLI flags and precedence.
-- [x] Describes output location, overwrite behavior, request count, and failure behavior.
-- [x] Examples are consistent with `--help` and tests.
-
-**Verification:** Checked examples against CLI help and passed `uv run pytest -q`.
-
-**Dependencies:** Task 4.
-
-**Files likely touched:** `README.md` or `docs/serp.md`, `config.example.yml`.
-
-**Estimated scope:** Small (2 files).
-
-## Checkpoint: Complete
-- [ ] All SERP spec success criteria are met.
-- [ ] `uv run pytest` and `uv run python -m bref serp --help` pass.
-- [ ] SERP is reviewed and accepted before work starts on `fetch`.
+- [x] `analyze-ingest`, `analyze-structure`, `analyze-language`, `analyze-facts`, `analyze-corpus`, `analyze-export`, and `analyze` are wired in capability order.
+- [x] The local `gry-casino` Fetch manifest completes through `bref analyze` without Docker.
+- [x] Unsupported language/model operations remain explicit; no semantic/LLM interpretation is fabricated.

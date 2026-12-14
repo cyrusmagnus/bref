@@ -14,5 +14,6 @@ wheels/
 .env.*
 !.env.example
 
-# Generated SERP reports
+# Generated SERP reports and fetched page HTML
 reports/
+/data/

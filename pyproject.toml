@@ -4,7 +4,11 @@ version = "0.1.0"
 description = "CLI for competitor content research"
 requires-python = ">=3.12"
 dependencies = [
+    "dateparser==1.5.1",
+    "lingua-language-detector==2.2.0",
     "pyyaml>=6.0.4",
+    "seleniumbase==4.60.2",
+    "simplemma==2.0.0",
     "typer>=0.29.3",
 ]
 
@@ -17,5 +21,13 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
-    "pytest>=9.2.0",
+    "pytest==9.1.1",
+    "ruff>=0.17.7",
 ]
+
+[tool.ruff.lint]
+# External YAML/JSON/provider shape errors remain ValueError/RuntimeError for CLI handling.
+ignore = ["TRY004"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["typer.Option"]

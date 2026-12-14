@@ -1,10 +1,11 @@
 # Analyze V1 Task List — `analyze-export`
 
 Plan: `tasks/plan-analyze-export.md`
-Spec: `spec/SPEC-analyze-export.md` (approved)
+Spec: `spec/SPEC-analyze-export.md` (schema v6)
 
-- [x] Add offline tests for provenance, order, empty-candidate pages, deterministic bytes, validation-before-write, and filesystem failures.
-- [x] Implement the standard-library exporter for `pages.jsonl`, `structure.jsonl`, `facts.jsonl`, and `analysis.json`.
-- [x] Verify focused and full test suites, Ruff, compileall, and `git diff --check`.
+- [x] Export ordered page, structure, language, facts, and corpus artifacts with standard-library JSON/JSONL.
+- [x] Validate page identities and corpus alignment before filesystem changes.
+- [x] Preserve manifest-last atomic publication and deterministic standard-library JSON/JSONL.
+- [x] Run focused/full tests, Ruff, compileall, and `git diff --check` after pipeline integration.
 
-The exporter is implemented as a callable module. CLI orchestration and the complete analytical artifact set remain in the `analyze` capability and future upstream modules.
+Lexical/corpus metrics are emitted when supported by page-language operations; unsupported languages are explicitly marked rather than emitted as fabricated zeroes.

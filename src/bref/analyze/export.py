@@ -3,24 +3,28 @@
 import json
 import os
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import Any
 
+from bref.analyze.corpus import CorpusAnalysis
 from bref.analyze.facts import FactsPage
+from bref.analyze.language import LanguagePage
 from bref.analyze.structure import StructurePage
 
-_ARTIFACT_NAMES = ("pages.jsonl", "structure.jsonl", "facts.jsonl")
+_ARTIFACT_NAMES = ("pages.jsonl", "structure.jsonl", "language.jsonl", "facts.jsonl", "corpus.json")
 
 
 def export_analysis(
     output_dir: str | os.PathLike[str],
     structures: Sequence[StructurePage],
+    languages: Sequence[LanguagePage],
     facts: Sequence[FactsPage],
+    corpus: CorpusAnalysis,
 ) -> Path:
-    """Export completed structure and fact analyses; return the manifest path."""
-    _validate_pages(structures, facts)
+    """Export completed page analyses and corpus observations."""
+    _validate_pages(structures, languages, facts, corpus)
 
     page_rows = [
         {
@@ -34,11 +38,18 @@ def export_analysis(
             "ingest_error": fact.ingest_error,
             "title": structure.title,
             "declared_language": structure.declared_language,
+            "language_code": language.language_code,
+            "language_status": language.language_status,
+            "language_method": language.language_method,
+            "language_confidence": language.language_confidence,
+            "language_analysis_status": language.analysis_status,
+            "fact_analysis_status": fact.analysis_status,
+            "fact_operation_statuses": fact.operation_statuses,
             "analysis_status": fact.analysis_status,
             "structure_extraction_errors": structure.extraction_errors,
             "fact_extraction_errors": fact.extraction_errors,
         }
-        for structure, fact in zip(structures, facts, strict=True)
+        for structure, language, fact in zip(structures, languages, facts, strict=True)
     ]
     structure_rows = [
         {
@@ -71,14 +82,17 @@ def export_analysis(
     payloads = {
         "pages.jsonl": _jsonl(page_rows),
         "structure.jsonl": _jsonl(structure_rows),
+        "language.jsonl": _jsonl(languages),
         "facts.jsonl": _jsonl(fact_rows),
+        "corpus.json": _json_bytes(corpus),
     }
+    artifact_rows = (page_rows, structure_rows, languages, fact_rows, (corpus,))
     manifest = {
-        "schema_version": 1,
+        "schema_version": 6,
         "page_count": len(structures),
         "artifacts": [
             {"filename": filename, "record_count": len(rows)}
-            for filename, rows in zip(_ARTIFACT_NAMES, (page_rows, structure_rows, fact_rows), strict=True)
+            for filename, rows in zip(_ARTIFACT_NAMES, artifact_rows, strict=True)
         ],
     }
     payloads["analysis.json"] = _json_bytes(manifest)
@@ -115,14 +129,18 @@ def export_analysis(
 
 
 def _validate_pages(
-    structures: Sequence[StructurePage], facts: Sequence[FactsPage]
+    structures: Sequence[StructurePage],
+    languages: Sequence[LanguagePage],
+    facts: Sequence[FactsPage],
+    corpus: CorpusAnalysis,
 ) -> None:
     structure_ids = tuple(page.page_id for page in structures)
+    language_ids = tuple(page.page_id for page in languages)
     fact_ids = tuple(page.page_id for page in facts)
-    if len(set(structure_ids)) != len(structure_ids) or len(set(fact_ids)) != len(fact_ids):
+    if any(len(set(page_ids)) != len(page_ids) for page_ids in (structure_ids, language_ids, fact_ids)):
         raise ValueError("Analysis pages must have unique page IDs.")
-    if structure_ids != fact_ids:
-        raise ValueError("Structure and facts must have the same page IDs in the same order.")
+    if not structure_ids == language_ids == fact_ids == corpus.page_ids:
+        raise ValueError("Structure, language, facts, and corpus must have the same page IDs in the same order.")
 
 
 def _jsonl(records: Sequence[object]) -> bytes:
@@ -145,7 +163,7 @@ def _json_bytes(value: object) -> bytes:
 def _to_json_value(value: Any) -> Any:
     if is_dataclass(value) and not isinstance(value, type):
         return {field.name: _to_json_value(getattr(value, field.name)) for field in fields(value)}
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         return {key: _to_json_value(item) for key, item in value.items()}
     if isinstance(value, (tuple, list)):
         return [_to_json_value(item) for item in value]

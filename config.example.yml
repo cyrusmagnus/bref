@@ -3,6 +3,9 @@ geo: "us"
 language: "en"
 num_results: 30
 # output: reports/espresso-machine
+fetch:
+  workers: 2
+  attempts: 5
 clusters:
   - id: buying-guide
     queries:

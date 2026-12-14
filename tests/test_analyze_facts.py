@@ -1,0 +1,248 @@
+from dataclasses import replace
+
+from bref.analyze.facts import analyze_facts
+from bref.analyze.ingest import IngestedPage
+from bref.analyze.language import analyze_language
+from bref.analyze.structure import extract_structure
+from bref.fetch.input import SerpSource
+
+
+def _page(page_id, html, *, status="success", language="ru", error=None, sources=None):
+    return IngestedPage(
+        page_id=page_id,
+        url=f"https://example.com/{page_id}",
+        final_url=None,
+        html_path=f"data/html/{page_id}.html",
+        html=html,
+        sources=sources or (SerpSource("cluster-a", "поисковый запрос", "ru", language, 1, 1),),
+        fetch_status=status,
+        fetch_attempts=1,
+        fetch_error=error,
+        ingest_error=None,
+    )
+
+
+def _analyze(*pages):
+    return analyze_facts(pages, [extract_structure(page) for page in pages])
+
+
+def test_preserves_input_order_provenance_and_failed_pages():
+    source = SerpSource("cluster-b", "query", "us", "en", 2, 5)
+    success = _page("page-success", "<p>Published in 2024.</p>", sources=(source,))
+    failed = _page("page-failed", None, status="failed", error="TimeoutException")
+
+    successful_result, failed_result = _analyze(success, failed)
+
+    assert [item.page_id for item in (successful_result, failed_result)] == [
+        "page-success", "page-failed",
+    ]
+    assert successful_result.sources == (source,)
+    assert successful_result.fetch_status == "success"
+    assert successful_result.candidates
+    assert failed_result.sources == failed.sources
+    assert failed_result.fetch_status == "failed"
+    assert failed_result.fetch_error == "TimeoutException"
+    assert failed_result.analysis_status == "failed"
+    assert failed_result.candidates == ()
+
+
+def test_pairs_structure_records_by_page_id_not_list_position():
+    first = _page("page-first", "<p>First 10</p>")
+    second = _page("page-second", "<p>Second 20</p>")
+    first_structure = extract_structure(first)
+    second_structure = replace(extract_structure(second), extraction_errors=("second-only",))
+
+    first_result, second_result = analyze_facts(
+        [first, second], [second_structure, first_structure]
+    )
+
+    assert first_result.extraction_errors == ()
+    assert second_result.extraction_errors == ("second-only",)
+
+
+def test_extracts_explicit_candidates_in_order_with_section_and_bounded_context():
+    html = """<html><body>
+    <h1>Offer</h1><p>Price $19.99; weight 5 kg; date 2024-06-18 at 14:30.</p>
+    <p>They wrote “Great value”.</p>
+    <script>price $100 and 99 kg</script><style>5 kg</style>
+    <h2>Second</h2><p>Again, price $19.99.</p>
+    </body></html>"""
+    page = _page("page-candidates", html)
+
+    result = _analyze(page)[0]
+
+    assert [candidate.kind for candidate in result.candidates] == [
+        "price", "quantity", "date_time", "date_time", "quote", "price",
+    ]
+    assert [candidate.text for candidate in result.candidates] == [
+        "$19.99", "5 kg", "2024-06-18", "14:30", "“Great value”", "$19.99",
+    ]
+    assert [candidate.order for candidate in result.candidates] == list(range(6))
+    assert [candidate.section_heading_order for candidate in result.candidates] == [
+        0, 0, 0, 0, 0, 1,
+    ]
+    assert all(candidate.text in candidate.context for candidate in result.candidates)
+    assert all(len(candidate.context) <= 240 for candidate in result.candidates)
+    assert "$100" not in repr(result)
+    assert "99 kg" not in repr(result)
+    assert not hasattr(result, "text")
+    assert not hasattr(result, "html")
+
+
+def test_extracts_quotes_marked_by_q_and_blockquote_elements():
+    page = _page(
+        "page-marked-quotes",
+        "<p>He said <q>short quote</q>.</p><blockquote>A longer <b>quoted passage</b>.</blockquote>",
+    )
+
+    result = _analyze(page)[0]
+
+    assert [(candidate.kind, candidate.text) for candidate in result.candidates] == [
+        ("quote", "short quote"),
+        ("quote", "A longer quoted passage."),
+    ]
+
+
+def test_bounds_long_quoted_candidates_and_marks_the_excerpt():
+    page = _page("page-long-quote", f"<blockquote>{'quote ' * 100}</blockquote>")
+
+    candidate = _analyze(page)[0].candidates[0]
+
+    assert candidate.kind == "quote"
+    assert len(candidate.text) == 240
+    assert candidate.text_truncated is True
+    assert candidate.context_truncated is True
+    assert len(candidate.context) <= 240
+
+
+def test_preserves_signs_on_numeric_price_and_quantity_candidates():
+    page = _page(
+        "page-signed-values",
+        "<p>Change -12; price -$19.99; temperature -5 °C.</p>",
+    )
+
+    result = _analyze(page)[0]
+
+    assert [(candidate.kind, candidate.text) for candidate in result.candidates] == [
+        ("numeric", "-12"),
+        ("price", "-$19.99"),
+        ("quantity", "-5 °C"),
+    ]
+
+
+def test_detects_english_and_russian_month_name_dates_without_normalizing():
+    page = _page(
+        "page-month-dates",
+        "<p>May 12, 2024; 12 мая 2024 года.</p>",
+    )
+
+    result = _analyze(page)[0]
+
+    assert [(candidate.kind, candidate.text) for candidate in result.candidates] == [
+        ("date_time", "May 12, 2024"),
+        ("date_time", "12 мая 2024 года"),
+    ]
+
+
+def test_extracts_locale_date_spans_without_normalizing_values():
+    page = _page(
+        "page-french-dates",
+        "<html lang='pl'><body><p>15 février 2024; 2 mars 2025. Les périodes françaises sont clairement indiquées dans ce texte.</p></body></html>",
+    )
+    structure = extract_structure(page)
+    language = analyze_language([page], [structure])
+
+    result = analyze_facts([page], [structure], language)[0]
+
+    assert language[0].language_code == "fr"
+    assert [(item.kind, item.text) for item in result.candidates if item.kind == "date_time"] == [
+        ("date_time", "15 février 2024"),
+        ("date_time", "2 mars 2025"),
+    ]
+    assert dict(result.operation_statuses)["locale_dates"] == "computed"
+    assert all(
+        item.method == "locale_dateparser"
+        for item in result.candidates
+        if item.kind == "date_time"
+    )
+
+
+def test_keeps_surface_patterns_when_locale_date_language_is_unsupported():
+    page = _page("page-unknown-date-language", "<p>Offer ends 2024-06-18 with value 20.</p>")
+    structure = extract_structure(page)
+    language = replace(
+        analyze_language([page], [structure])[0],
+        language_code="xx",
+        language_status="detected",
+    )
+
+    result = analyze_facts([page], [structure], [language])[0]
+
+    assert any(item.text == "2024-06-18" for item in result.candidates)
+    assert dict(result.operation_statuses)["locale_dates"] == "unsupported_language"
+
+
+def test_detects_month_day_dates_when_year_is_not_stated():
+    page = _page("page-yearless-dates", "<p>Offer ends May 12; возврат до 12 мая.</p>")
+
+    result = _analyze(page)[0]
+
+    assert [(candidate.kind, candidate.text) for candidate in result.candidates] == [
+        ("date_time", "May 12"),
+        ("date_time", "12 мая"),
+    ]
+
+
+def test_recognizes_valid_clock_times_without_accepting_invalid_meridiem_hours():
+    page = _page("page-times", "<p>Open at 14:30 or 3:30 PM, not 13:30 PM.</p>")
+
+    result = _analyze(page)[0]
+
+    assert [candidate.text for candidate in result.candidates if candidate.kind == "date_time"] == [
+        "14:30", "3:30 PM",
+    ]
+
+
+def test_bounds_long_page_context_and_marks_truncation():
+    page = _page("page-long-context", f"<p>{'x' * 300} 42 {'y' * 300}</p>")
+
+    candidate = _analyze(page)[0].candidates[0]
+
+    assert candidate.text == "42"
+    assert len(candidate.context) == 240
+    assert "42" in candidate.context
+    assert candidate.context_truncated is True
+
+
+def test_keeps_ambiguous_values_as_numeric_candidates_without_normalizing():
+    page = _page("page-ambiguous", "<p>Value 03/04/2024, count 12, size 5?</p>")
+
+    result = _analyze(page)[0]
+
+    candidates = {candidate.text: candidate.kind for candidate in result.candidates}
+    assert candidates["03/04/2024"] == "numeric"
+    assert candidates["12"] == "numeric"
+    assert candidates["5"] == "numeric"
+    assert all(not hasattr(candidate, "normalized_value") for candidate in result.candidates)
+
+
+def test_retains_unavailable_pages_without_fabricated_candidates():
+    missing = _page("page-missing", None)
+
+    result = _analyze(missing)[0]
+
+    assert result.analysis_status == "unavailable"
+    assert result.candidates == ()
+    assert result.extraction_errors
+
+
+def test_leaves_source_html_unchanged_and_handles_unclosed_markup():
+    html = "<body><h2>Facts<p>Published 2024-06-18"
+    page = _page("page-unclosed", html)
+
+    result = _analyze(page)[0]
+
+    assert [(item.text, item.section_heading_order) for item in result.candidates] == [
+        ("2024-06-18", 0),
+    ]
+    assert page.html == html

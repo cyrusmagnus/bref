@@ -12,6 +12,7 @@ def test_top_level_help_lists_serp_command():
         [sys.executable, "-m", "bref", "--help"],
         capture_output=True,
         text=True,
+        check=False,
     )
 
     assert result.returncode == 0
@@ -75,6 +76,7 @@ def test_serp_help_works_without_api_key():
         [sys.executable, "-m", "bref", "serp", "--help"],
         capture_output=True,
         text=True,
+        check=False,
     )
 
     assert result.returncode == 0

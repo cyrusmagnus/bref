@@ -1,6 +1,6 @@
 # Spec: `analyze-export` — Analyze V1 module
 
-Status: approved
+Status: implemented (schema v6)
 Capability: `analyze-export` in `spec/capability-map.md`
 Release: one Analyze V1; this module boundary is not a separate release.
 
@@ -12,7 +12,7 @@ The exporter is local and deterministic. It does not analyze content, call an LL
 
 ## Tech Stack
 
-- Python 3.12+, `uv`, immutable records from `analyze-structure` and `analyze-facts`.
+- Python 3.12+, `uv`, immutable records from `analyze-structure`, `analyze-language`, `analyze-facts`, and `analyze-corpus`.
 - Python standard-library `json`, `pathlib`, `tempfile`, and `os` only. Pydantic, Polars, and `orjson` remain unselected candidates pending separate review and workload evidence.
 - JSONL is UTF-8, one JSON object per line, with Unicode preserved. Serialization must reject non-finite numeric values rather than emit non-standard JSON.
 
@@ -29,16 +29,18 @@ This module exposes a callable export function. The later `analyze` capability o
 
 ## Inputs and Outputs
 
-Input: ordered `StructurePage` and `FactsPage` sequences for the same pages. Their `page_id` sequences must match exactly, with no duplicates. Validate this before touching the filesystem. Preserve input order.
+Input: ordered `StructurePage`, `LanguagePage`, and `FactsPage` sequences plus one `CorpusAnalysis` for the same pages. Their page-ID sequences must match exactly, with no duplicates. Validate this before touching the filesystem. Preserve input order.
 
 Output directory: the caller-selected analysis directory, conventionally `reports/<query>/analysis/`. The exporter owns only the files listed below. Existing SERP/Fetch files and other files in the report directory must remain untouched.
 
-### V1 artifacts
+### Schema v6 artifacts
 
-- `pages.jsonl`: exactly one record per input page, containing page ID, source URL/final URL, SERP source provenance, Fetch status/attempts/errors, structure title and declared language, fact-analysis status, and page-level extraction errors. Failed and unavailable pages remain represented.
+- `pages.jsonl`: exactly one record per input page, containing page ID, source URL/final URL, SERP source provenance, Fetch status/attempts/errors, title, declared/page language, method/confidence/status, language/fact operation statuses, and page-level extraction errors. Failed and unavailable pages remain represented.
 - `structure.jsonl`: exactly one record per input page, containing the page ID and observed structure fields (`headings`, block counts/observations, links, structured data, controls, extraction errors). Preserve source/document order and values supplied by the module.
-- `facts.jsonl`: one record per extracted fact candidate, in page and document order, with page ID, URLs, SERP source provenance, and the complete candidate evidence (`kind`, raw `text`, bounded `context`, source order, section reference, and truncation flags). A page with no candidates has no `facts.jsonl` row; its page status remains in `pages.jsonl`.
-- `analysis.json`: a small manifest containing `schema_version`, page count, and each emitted artifact's filename and record count. The manifest is written last and signals that the artifact set was completed.
+- `language.jsonl`: exactly one record per page with detected/declared language and method, operation statuses, section metrics, raw token and lemma frequencies, n-grams, exact/token/lemma query matches, and bounded contexts. It contains no full body text.
+- `facts.jsonl`: one record per extracted fact candidate, in page and document order, with page ID, URLs, SERP source provenance, and the complete candidate evidence (`kind`, raw `text`, bounded `context`, source order, section reference, truncation flags, and extraction `method`). A page with no candidates has no `facts.jsonl` row; its page status remains in `pages.jsonl`.
+- `corpus.json`: one aggregate record containing observed structure/fact/query coverage plus language-grouped TF/DF/IDF, TF-IDF, n-gram document statistics, BM25 query relevance, adjacent-lemma PMI collocations, log-likelihood keyness, and exact lemma overlap. Unsupported language operations remain explicitly marked.
+- `analysis.json`: a small manifest containing `schema_version: 6`, page count, and each emitted artifact's filename and record count. The manifest is written last and signals that the artifact set was completed.
 
 Do not serialize source HTML, a full DOM, full page text, secrets, or data not present in the input records. Do not normalize facts, infer missing metadata, verify claims, or deduplicate repeated candidates.
 
@@ -58,7 +60,9 @@ The proposed end-state artifact names (`terms.json`, `collocations.json`, `conte
 ```text
 src/bref/analyze/export.py       → record validation, deterministic serialization, safe writes
 src/bref/analyze/structure.py   → structure records (read-only inputs)
+src/bref/analyze/language.py    → language records (read-only inputs)
 src/bref/analyze/facts.py       → fact-candidate records (read-only inputs)
+src/bref/analyze/corpus.py      → corpus aggregates (read-only inputs)
 tests/test_analyze_export.py    → offline serialization and filesystem-safety tests
 reports/<query>/analysis/       → generated JSON/JSONL artifacts
 ```
@@ -71,7 +75,7 @@ Use small standard-library helpers and preserve typed records, source order, and
 
 All tests use temporary directories and constructed input records; no network, browser, model, or LLM is allowed. Cover:
 
-- One `pages.jsonl` and `structure.jsonl` record per page, including failed/unavailable statuses, in original order.
+- One `pages.jsonl`, `structure.jsonl`, and `language.jsonl` record per page, including failed/unavailable statuses, in original order; one corpus aggregate record.
 - Fact-candidate order, source links, exact raw text/context, and an empty-candidate page represented in `pages.jsonl`.
 - Unicode preservation, valid JSONL line boundaries, deterministic bytes, manifest counts, and non-finite-number rejection.
 - Duplicate or mismatched page IDs rejected before any filesystem change.
@@ -82,7 +86,7 @@ All tests use temporary directories and constructed input records; no network, b
 ## Boundaries
 
 - **Always:** Preserve page/source/fact provenance and order; emit only available results; retain failed page records; write only exporter-owned files; use local files and standard-library JSON.
-- **Ask first:** Add dependencies; change artifact schema/field meaning; emit raw HTML/body text; write into Fetch/SERP-owned paths; add LLM-derived artifacts or semantic interpretation.
+- **Ask first:** Add dependencies beyond the reviewed Dateparser/Lingua/Simplemma set; change artifact schema/field meaning; emit raw HTML/body text; write into Fetch/SERP-owned paths; add LLM-derived artifacts or semantic interpretation.
 - **Never:** Modify source inputs; fabricate unsupported outputs; mark fact candidates as verified; silently drop failed pages; overwrite unrelated report files.
 
 ## Success Criteria
@@ -92,14 +96,14 @@ All tests use temporary directories and constructed input records; no network, b
 3. Output is valid UTF-8 JSON/JSONL, includes an artifact manifest, and contains only completed artifact types.
 4. A failed validation or serialization step leaves existing outputs untouched; successful replacement does not alter unrelated report/source files.
 5. No body text, HTML, or full DOM is exported.
-6. Tests run offline and without third-party dependencies.
+6. Tests run offline without Docker, runtime network, or runtime model downloads; the pinned language packages provide local detection/lemmatization data.
 
 ## Out of Scope
 
-CLI orchestration, corpus/lexical/LLM outputs, final competitive summary generation, schema validation with third-party tools, concurrent serialization, compression, and incremental database storage.
+CLI implementation details, language-dependent lexical/corpus statistics, LLM outputs, final competitive summary generation, schema validation with third-party tools, concurrent serialization, compression, and incremental database storage.
 
 ## Resolved Contract Decisions
 
-1. V1 uses module-oriented `structure.jsonl` and `facts.jsonl`; finer-grained artifact files can be added when their producer schemas are defined.
+1. Schema v6 emits module-oriented structure, language, facts, and corpus artifacts; finer-grained artifacts can be added when their producer schemas are defined.
 2. V1 uses per-file atomic replacement, removes the old completion manifest before replacing artifacts, and publishes the new manifest last. A failed replacement can leave a partial set of JSONL files, but without a completion manifest it is not presented as complete.
-3. The approved V1 artifact set is `pages.jsonl`, `structure.jsonl`, `facts.jsonl`, and `analysis.json`. No third-party dependencies are approved by this spec.
+3. The V1 artifact set is `pages.jsonl`, `structure.jsonl`, `language.jsonl`, `facts.jsonl`, `corpus.json`, and `analysis.json`; the manifest lists all five data artifacts. JSON/JSONL serialization uses only the standard library.
