@@ -5,6 +5,7 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import pairwise
+from urllib.parse import urlsplit
 
 from bref.analyze.facts import FactsPage
 from bref.analyze.language import LanguagePage, TokenOccurrence
@@ -73,6 +74,7 @@ class QueryRelevance:
     bm25_score: float
     query_terms: tuple[str, ...]
     bm25_parameters: tuple[tuple[str, float], ...] = (("k1", 1.5), ("b", 0.75))
+    match_scope: str = "serp_provenance"
 
 
 @dataclass(frozen=True)
@@ -83,6 +85,11 @@ class Collocation:
     occurrence_count: int
     pmi: float
     page_ids: tuple[str, ...]
+    document_frequency: int = 0
+    domain_frequency: int = 0
+    log_likelihood: float = 0.0
+    dice: float = 0.0
+    scope: str = "adjacent_within_sentence_and_block"
 
 
 @dataclass(frozen=True)
@@ -92,6 +99,13 @@ class Keyness:
     term: str
     log_likelihood: float
     direction: str
+    term_frequency_in_document: int = 0
+    term_frequency_in_reference: int = 0
+    document_token_count: int = 0
+    reference_token_count: int = 0
+    document_per_thousand: float = 0.0
+    reference_per_thousand: float = 0.0
+    reference_corpus_id: str = "document_vs_remaining_language_corpus"
 
 
 @dataclass(frozen=True)
@@ -309,10 +323,12 @@ def _lexical_status(languages: Sequence[LanguagePage]) -> str:
 def _lexical_aggregates(languages: Sequence[LanguagePage]):
     documents: dict[str, list[tuple[LanguagePage, Counter[str], int]]] = {}
     for page in languages:
-        if page.language_code is None or page.tokens is None:
+        if page.tokens is None:
             continue
-        terms = Counter(token.lemma.casefold() for token in page.tokens)
-        documents.setdefault(page.language_code, []).append((page, terms, len(page.tokens)))
+        terms = Counter((token.lemma or token.form).casefold() for token in page.tokens)
+        documents.setdefault(page.language_code or "undetermined", []).append(
+            (page, terms, len(page.tokens))
+        )
 
     term_statistics = []
     ngram_statistics = []
@@ -382,17 +398,17 @@ def _lexical_aggregates(languages: Sequence[LanguagePage]):
                     QueryRelevance(
                         source.cluster_id, source.query, source.geo, source.language,
                         page.page_id, tf_idf_score, bm25_score, match.query_terms,
+                        match_scope=match.match_scope,
                     )
                 )
 
         for page, terms, length in docs:
-            other_docs = [item for item in docs if item[0].page_id != page.page_id]
-            other_total = sum(other_length for _, _, other_length in other_docs)
+            other_total = total_tokens - length
             if not length or not other_total:
                 continue
             for term in collection_frequency:
                 a = terms[term]
-                c = sum(other_terms[term] for _, other_terms, _ in other_docs)
+                c = collection_frequency[term] - a
                 if not a and not c:
                     continue
                 b = length - a
@@ -400,8 +416,17 @@ def _lexical_aggregates(languages: Sequence[LanguagePage]):
                 score = _log_likelihood(a, b, c, d)
                 keyness.append(
                     Keyness(
-                        page.page_id, language, term, score,
+                        page.page_id,
+                        language,
+                        term,
+                        score,
                         "page" if a / length > c / other_total else "corpus",
+                        term_frequency_in_document=a,
+                        term_frequency_in_reference=c,
+                        document_token_count=length,
+                        reference_token_count=other_total,
+                        document_per_thousand=a * 1000 / length,
+                        reference_per_thousand=c * 1000 / other_total,
                     )
                 )
 
@@ -412,12 +437,14 @@ def _lexical_aggregates(languages: Sequence[LanguagePage]):
         total_pairs = 0
         page_term_sets = []
         for page, _, _ in docs:
-            sections: dict[int | None, list[TokenOccurrence]] = {}
+            sections: dict[tuple[int | None, int, int], list[TokenOccurrence]] = {}
             for token in page.tokens or ():
-                sections.setdefault(token.section_order, []).append(token)
+                sections.setdefault(
+                    (token.section_order, token.block_order, token.sentence_order), []
+                ).append(token)
             page_pairs: set[tuple[str, str]] = set()
             for section_tokens in sections.values():
-                lemmas = [token.lemma.casefold() for token in section_tokens]
+                lemmas = [(token.lemma or token.form).casefold() for token in section_tokens]
                 for left, right in pairwise(lemmas):
                     pair = (left, right)
                     bigram_counts[pair] += 1
@@ -427,15 +454,40 @@ def _lexical_aggregates(languages: Sequence[LanguagePage]):
                     total_pairs += 1
             for pair in page_pairs:
                 bigram_pages.setdefault(pair, []).append(page.page_id)
-            term_order = tuple(dict.fromkeys(token.lemma.casefold() for token in page.tokens or ()))
+            term_order = tuple(
+                dict.fromkeys((token.lemma or token.form).casefold() for token in page.tokens or ())
+            )
             page_term_sets.append((page.page_id, set(terms), term_order))
         for (left, right), frequency in bigram_counts.items():
             pmi = math.log2(
                 frequency * total_pairs
                 / (left_marginals[left] * right_marginals[right])
             )
+            page_ids = tuple(bigram_pages[(left, right)])
+            left_count = left_marginals[left]
+            right_count = right_marginals[right]
             collocations.append(
-                Collocation(language, left, right, frequency, pmi, tuple(bigram_pages[(left, right)]))
+                Collocation(
+                    language,
+                    left,
+                    right,
+                    frequency,
+                    pmi,
+                    page_ids,
+                    document_frequency=len(page_ids),
+                    domain_frequency=len({
+                        urlsplit(page.url).hostname
+                        for page, _, _ in docs
+                        if page.page_id in page_ids and urlsplit(page.url).hostname
+                    }),
+                    log_likelihood=_log_likelihood(
+                        frequency,
+                        left_count - frequency,
+                        right_count - frequency,
+                        total_pairs - left_count - right_count + frequency,
+                    ),
+                    dice=2 * frequency / (left_count + right_count),
+                )
             )
 
         for index, (first_id, first_terms, first_order) in enumerate(page_term_sets):

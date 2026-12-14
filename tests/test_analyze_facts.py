@@ -60,6 +60,14 @@ def test_pairs_structure_records_by_page_id_not_list_position():
     assert second_result.extraction_errors == ("second-only",)
 
 
+def test_does_not_merge_numbers_from_adjacent_independent_links():
+    page = _page("page-adjacent-numbers", "<p><a>10</a><a>20</a></p>")
+
+    result = _analyze(page)[0]
+
+    assert [candidate.text for candidate in result.candidates] == ["10", "20"]
+
+
 def test_extracts_explicit_candidates_in_order_with_section_and_bounded_context():
     html = """<html><body>
     <h1>Offer</h1><p>Price $19.99; weight 5 kg; date 2024-06-18 at 14:30.</p>
@@ -113,6 +121,21 @@ def test_bounds_long_quoted_candidates_and_marks_the_excerpt():
     assert candidate.text_truncated is True
     assert candidate.context_truncated is True
     assert len(candidate.context) <= 240
+
+
+def test_recognizes_uzbek_sums_and_keeps_phone_numbers_as_single_candidates():
+    page = _page(
+        "page-uzs-phone",
+        "<p>Price 1 500 000 UZS or 1 500 000 so'm. Call +998 94 114 3232.</p>",
+    )
+
+    candidates = _analyze(page)[0].candidates
+
+    assert [(item.kind, item.text) for item in candidates] == [
+        ("price", "1 500 000 UZS"),
+        ("price", "1 500 000 so'm"),
+        ("phone", "+998 94 114 3232"),
+    ]
 
 
 def test_preserves_signs_on_numeric_price_and_quantity_candidates():
@@ -206,12 +229,14 @@ def test_recognizes_valid_clock_times_without_accepting_invalid_meridiem_hours()
 def test_bounds_long_page_context_and_marks_truncation():
     page = _page("page-long-context", f"<p>{'x' * 300} 42 {'y' * 300}</p>")
 
-    candidate = _analyze(page)[0].candidates[0]
+    result = _analyze(page)[0]
+    candidate = result.candidates[0]
 
     assert candidate.text == "42"
     assert len(candidate.context) == 240
     assert "42" in candidate.context
     assert candidate.context_truncated is True
+    assert result.analysis_status == "complete"
 
 
 def test_keeps_ambiguous_values_as_numeric_candidates_without_normalizing():

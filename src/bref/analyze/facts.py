@@ -10,13 +10,14 @@ from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from html.parser import HTMLParser
 
 from dateparser.search import search_dates
 
+from bref.analyze.document import CanonicalDocument
 from bref.analyze.ingest import IngestedPage
 from bref.analyze.language import LanguagePage
 from bref.analyze.structure import StructurePage
+from bref.analyze.text import extract_text
 from bref.fetch.input import SerpSource
 
 
@@ -50,18 +51,11 @@ class FactsPage:
 
 _MAX_CONTEXT_LENGTH = 240
 _MAX_CANDIDATE_TEXT_LENGTH = 240
-_IGNORED_TAGS = {"script", "style", "title"}
-_BLOCK_TAGS = {
-    "address", "article", "blockquote", "br", "dd", "div", "dl", "dt",
-    "figcaption", "figure", "footer", "h1", "h2", "h3", "h4", "h5", "h6",
-    "header", "hr", "li", "main", "nav", "ol", "p", "pre", "section",
-    "table", "td", "th", "tr", "ul",
-}
-_UNSIGNED_NUMBER = r"\d[\d,]*(?:\.\d+)?"
+_UNSIGNED_NUMBER = r"\d(?:[\d, ]*\d)?(?:[.,]\d+)?"
 _NUMBER = r"[+-]?" + _UNSIGNED_NUMBER
 _CURRENCY = (
     r"(?:(?:[+-]\s*)?[$€£¥₽]\s*[+-]?" + _UNSIGNED_NUMBER
-    + r"|" + _NUMBER + r"\s*(?:USD|EUR|GBP|JPY|RUB|руб\.?|доллар(?:а|ов)?|евро))"
+    + r"|" + _NUMBER + r"\s*(?:USD|EUR|GBP|JPY|RUB|UZS|UZB|руб\.?|доллар(?:а|ов)?|евро|сум(?:а|ов)?|so['’]?m))"
 )
 _UNITS = (
     r"(?:kg|g|mg|lb|lbs|oz|km|cm|mm|m|mi|ft|in|°C|°F|℃|℉|мг|кг|г|см|мм|м|км|л|мл)"
@@ -74,6 +68,7 @@ _MONTH_DATE = (
 )
 _TIME = r"(?<!\d)(?:(?:[01]?\d|2[0-3]):[0-5]\d(?!\s?[AP]M)|(?:0?[1-9]|1[0-2]):[0-5]\d\s?[AP]M)(?!\w)"
 _PATTERNS = (
+    ("phone", re.compile(r"(?<!\w)\+?[\d ()-]{10,}\d(?!\w)")),
     ("price", re.compile(r"(?<!\w)" + _CURRENCY + r"(?!\w)", re.IGNORECASE)),
     ("quantity", re.compile(r"(?<!\w)" + _NUMBER + r"\s*" + _UNITS + r"(?!\w)", re.IGNORECASE)),
     ("date_time", re.compile(_MONTH_DATE + r"|(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)|" + _TIME, re.IGNORECASE)),
@@ -82,76 +77,11 @@ _PATTERNS = (
 )
 
 
-class _VisibleTextParser(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.parts: list[str] = []
-        self.ranges: list[tuple[int, int, int | None]] = []
-        self._range_starts: list[int] = []
-        self.quotes: list[tuple[int, int]] = []
-        self._quote_starts: list[tuple[str, int]] = []
-        self.current_section: int | None = None
-        self._heading_count = 0
-        self._ignored_tag: str | None = None
-        self._length = 0
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if self._ignored_tag is not None:
-            return
-        if tag in _IGNORED_TAGS:
-            self._ignored_tag = tag
-            return
-        if tag in _BLOCK_TAGS:
-            self._append(" ")
-        if tag in {"q", "blockquote"}:
-            self._quote_starts.append((tag, self._length))
-        if len(tag) == 2 and tag[0] == "h" and tag[1] in "123456":
-            self.current_section = self._heading_count
-            self._heading_count += 1
-
-    def handle_endtag(self, tag: str) -> None:
-        if self._ignored_tag is not None:
-            if tag == self._ignored_tag:
-                self._ignored_tag = None
-            return
-        for index in range(len(self._quote_starts) - 1, -1, -1):
-            quote_tag, start = self._quote_starts[index]
-            if quote_tag == tag:
-                del self._quote_starts[index]
-                end = self._length
-                while start < end and self._text_character(start).isspace():
-                    start += 1
-                while start < end and self._text_character(end - 1).isspace():
-                    end -= 1
-                if start < end:
-                    self.quotes.append((start, end))
-                break
-        if tag in _BLOCK_TAGS:
-            self._append(" ")
-
-    def handle_data(self, data: str) -> None:
-        if self._ignored_tag is None:
-            self._append(data)
-
-    def _append(self, text: str) -> None:
-        if not text:
-            return
-        start = self._length
-        self.parts.append(text)
-        self._length += len(text)
-        self.ranges.append((start, self._length, self.current_section))
-        self._range_starts.append(start)
-
-    def _text_character(self, offset: int) -> str:
-        index = bisect_right(self._range_starts, offset) - 1
-        start, _, _ = self.ranges[index]
-        return self.parts[index][offset - start]
-
-
 def analyze_facts(
     pages: Sequence[IngestedPage],
     structures: Sequence[StructurePage],
     languages: Sequence[LanguagePage] | None = None,
+    documents: Sequence[CanonicalDocument] | None = None,
 ) -> tuple[FactsPage, ...]:
     structures_by_id = {structure.page_id: structure for structure in structures}
     if len(structures_by_id) != len(structures):
@@ -162,6 +92,13 @@ def analyze_facts(
         or set(languages_by_id) != {page.page_id for page in pages}
     ):
         raise ValueError("Language pages must match fact pages by unique page ID.")
+
+    documents_by_id = {document.page_id: document for document in documents or ()}
+    if documents is not None and (
+        len(documents_by_id) != len(documents)
+        or tuple(documents_by_id) != tuple(page.page_id for page in pages)
+    ):
+        raise ValueError("Canonical documents must match fact pages by unique page ID and order.")
 
     results = []
     for page in pages:
@@ -178,19 +115,21 @@ def analyze_facts(
             errors = (page.ingest_error or "Page HTML is unavailable.",)
             operation_statuses = (("surface_patterns", "unavailable"), ("locale_dates", "unavailable"))
         else:
-            parser = _VisibleTextParser()
             try:
-                parser.feed(page.html)
-                parser.close()
-                text = "".join(parser.parts)
+                extracted = (
+                    documents_by_id[page.page_id].extraction
+                    if documents is not None
+                    else extract_text(page.html)
+                )
+                text = extracted.text
                 date_spans, date_status = (
                     _locale_date_spans(text, language.language_code)
                     if language is not None
                     else ((), "not_applicable")
                 )
-                candidates = _extract_candidates(text, parser.ranges, parser.quotes, date_spans)
+                candidates = _extract_candidates(text, list(extracted.ranges), list(extracted.quotes), date_spans)
                 errors = ()
-                status = "partial"
+                status = "complete"
                 operation_statuses = (("surface_patterns", "computed"), ("locale_dates", date_status))
             except (AssertionError, ValueError) as error:
                 candidates = ()
@@ -198,8 +137,10 @@ def analyze_facts(
                 status = "partial"
                 operation_statuses = (("surface_patterns", "partial"), ("locale_dates", "unavailable"))
 
-        if structure is not None and structure.extraction_errors and status == "partial":
+        if structure is not None and structure.extraction_errors:
             errors = (*errors, *structure.extraction_errors)
+            if status == "complete":
+                status = "partial"
 
         results.append(
             FactsPage(

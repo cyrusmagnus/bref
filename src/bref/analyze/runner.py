@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from bref.analyze.corpus import analyze_corpus
+from bref.analyze.document import build_document
 from bref.analyze.export import export_analysis
 from bref.analyze.facts import analyze_facts
 from bref.analyze.ingest import ingest_fetch_manifest
@@ -15,9 +16,11 @@ def run_analysis(
 ) -> Path:
     """Analyze every manifest page and return the published artifact manifest."""
     pages = ingest_fetch_manifest(manifest_path, project_root)
+    documents = tuple(build_document(page) for page in pages)
     structures = tuple(extract_structure(page) for page in pages)
-    languages = analyze_language(pages, structures)
-    facts = analyze_facts(pages, structures, languages)
+    research_queries = tuple(source for page in pages for source in page.sources)
+    languages = analyze_language(pages, structures, documents, research_queries)
+    facts = analyze_facts(pages, structures, languages, documents)
     corpus = analyze_corpus(structures, languages, facts)
     target = output_dir if output_dir is not None else manifest_path.parent / "analysis"
-    return export_analysis(target, structures, languages, facts, corpus)
+    return export_analysis(target, structures, languages, facts, corpus, documents)

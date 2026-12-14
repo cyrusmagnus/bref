@@ -34,13 +34,22 @@ def test_runs_local_analysis_pipeline_and_exports_all_available_evidence(tmp_pat
     output = report_dir / "analysis"
     assert manifest_out == output / "analysis.json"
     assert {path.name for path in output.iterdir()} == {
-        "analysis.json", "pages.jsonl", "structure.jsonl", "language.jsonl",
-        "facts.jsonl", "corpus.json",
+        "analysis.json", "pages.jsonl", "structure.jsonl", "sections.jsonl",
+        "fragments.jsonl", "language.jsonl", "facts.jsonl", "corpus.json", "statistics", "research",
     }
     pages = [json.loads(line) for line in (output / "pages.jsonl").read_text(encoding="utf-8").splitlines()]
     language = json.loads((output / "language.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    sections = [json.loads(line) for line in (output / "sections.jsonl").read_text(encoding="utf-8").splitlines()]
+    fragments = [json.loads(line) for line in (output / "fragments.jsonl").read_text(encoding="utf-8").splitlines()]
+    research_summary = json.loads((output / "research" / "summary.json").read_text(encoding="utf-8"))
+    overview = (output / "research" / "overview.md").read_text(encoding="utf-8")
     corpus = json.loads((output / "corpus.json").read_text(encoding="utf-8"))
     assert pages[0]["title"] == "Promocja"
+    assert pages[0]["full_text"] == "Casino bonus Cena 20 z\u0142."
+    assert sections[0]["heading"] == "Casino bonus"
+    assert [fragment["kind"] for fragment in fragments] == ["heading", "paragraph"]
+    assert research_summary["page_count"] == 1
+    assert "casino bonus" in overview
     assert pages[0]["language_status"] == "declared"
     assert language["query_matches"][0]["occurrence_count"] == 1
     assert dict(corpus["operation_statuses"])["lexical_statistics"] == "computed"

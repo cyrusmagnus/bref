@@ -67,6 +67,20 @@ def test_page_declared_language_takes_precedence_over_query_language():
     assert result.language_status == "declared"
 
 
+def test_separates_adjacent_link_text_before_language_analysis():
+    page = _page(
+        "page-adjacent-links",
+        "<html lang='en'><body><nav><a>menu</a><a>solutions</a></nav>"
+        "<p>Restaurants use software to manage their daily business operations.</p></body></html>",
+        language="en",
+    )
+
+    result = analyze_language([page], [extract_structure(page)])[0]
+
+    assert {token.form.casefold() for token in result.tokens} >= {"menu", "solutions"}
+    assert all(token.form.casefold() != "menusolutions" for token in result.tokens)
+
+
 def test_detects_language_tokenizes_and_lemmatizes_with_page_language():
     source = SerpSource("cluster-a", "hotel are welcome", "us", "pl", 1, 1)
     page = _page(
@@ -104,6 +118,53 @@ def test_empty_lexical_input_retains_zero_match_results():
     assert result.token_query_matches[0].lemma_occurrence_count == 0
 
 
+def test_unicode_fallback_tokenizes_multiple_scripts_without_lemmas(monkeypatch):
+    import bref.analyze.language as language_module
+
+    samples = (
+        ("ja", "日本語の文章を読みます。", "日"),
+        ("zh", "中文内容进行分析。", "中"),
+        ("ar", "النص العربي قابل للتحليل", "النص"),
+        ("ko", "한국어 문장을 분석합니다.", "한"),
+        ("th", "ภาษาไทยสำหรับการวิเคราะห์", "ภ"),
+    )
+    for language, text, expected in samples:
+        monkeypatch.setattr(
+            language_module, "_identify_language",
+            lambda _text, _declared: ("xx", "detected", "test", 1.0),
+        )
+        page = _page(language, f"<html><body><p>{text}</p></body></html>")
+
+        result = analyze_language([page], [extract_structure(page)])[0]
+
+        assert any(token.form == expected for token in result.tokens)
+        assert all(token.lemma is None for token in result.tokens)
+        assert dict(result.operation_statuses)["tokenization"] == "computed"
+        assert result.analysis_status == "complete"
+        assert result.token_offset_basis == "normalized_text_within_section"
+
+
+def test_language_detection_prioritizes_main_content_over_navigation(monkeypatch):
+    import bref.analyze.language as language_module
+
+    page = _page(
+        "page-language-zones",
+        "<html lang='en'><nav><p>Navigation menu links and header content.</p></nav>"
+        "<main><p>Main article text.</p></main></html>",
+        language="en",
+    )
+    observed = []
+    monkeypatch.setattr(
+        language_module,
+        "_identify_language",
+        lambda text, declared: (observed.append(text) or "en", "detected", "test", 1.0),
+    )
+
+    analyze_language([page], [extract_structure(page)])[0]
+
+    assert observed == ["Main article text."]
+
+
 def test_detects_unsupported_language_without_fabricating_tokens():
     page = _page(
         "page-japanese",
@@ -114,9 +175,14 @@ def test_detects_unsupported_language_without_fabricating_tokens():
 
     assert result.language_code == "ja"
     assert result.language_status == "declared"
-    assert result.tokens is None
-    assert result.token_count is None
-    assert dict(result.operation_statuses)["tokenization"] == "unsupported_language"
+    assert result.tokens
+    assert result.token_count == len(result.tokens)
+    assert all(token.lemma is None for token in result.tokens)
+    assert result.term_frequencies
+    assert result.ngram_frequencies
+    assert dict(result.operation_statuses)["tokenization"] == "computed"
+    assert dict(result.operation_statuses)["lemmatization"] == "unsupported_language"
+    assert dict(result.operation_statuses)["ngrams"] == "computed"
 
 
 def test_reports_explicit_status_for_supported_and_unsupported_operations():
@@ -140,6 +206,77 @@ def test_missing_page_language_does_not_fall_back_to_query_language():
     assert result.query_languages == ("pl",)
     assert result.language_code is None
     assert result.language_status == "undetermined"
+
+
+def test_exact_surface_query_match_does_not_match_inside_longer_words():
+    source = SerpSource("cluster-a", "hotel", "us", "en", 1, 1)
+    page = _page(
+        "page-query-boundaries",
+        "<html lang='en'><body><p>hotel hotels hotelization.</p></body></html>",
+        language="en",
+        sources=(source,),
+    )
+
+    result = analyze_language([page], [extract_structure(page)])[0]
+
+    assert result.query_matches[0].occurrence_count == 1
+    assert result.query_matches[0].occurrences[0].context.endswith("hotel hotels hotelization.")
+
+
+def test_ngrams_do_not_cross_sentence_boundaries():
+    page = _page(
+        "page-sentence-boundaries",
+        "<html lang='en'><body><p>Red fox. Blue bird.</p></body></html>",
+        language="en",
+    )
+
+    result = analyze_language([page], [extract_structure(page)])[0]
+
+    ngrams = {item.term for item in result.ngram_frequencies}
+    assert "fox blue" not in ngrams
+    assert "red fox" in ngrams
+    assert "blue bird" in ngrams
+
+
+def test_ngrams_do_not_cross_list_items_or_table_cells():
+    page = _page(
+        "page-structured-boundaries",
+        "<html lang='en'><body><ul><li>red fox</li><li>blue bird</li></ul>"
+        "<p>black cat<br>white dog</p>"
+        "<table><tr><td>green tree</td><td>yellow flower</td></tr></table></body></html>",
+        language="en",
+    )
+
+    result = analyze_language([page], [extract_structure(page)])[0]
+
+    ngrams = {item.term for item in result.ngram_frequencies}
+    assert "fox blue" not in ngrams
+    assert "tree yellow" not in ngrams
+    assert "cat white" not in ngrams
+
+
+def test_analyzes_cluster_queries_beyond_page_serp_provenance():
+    page_source = SerpSource("cluster-a", "restaurant software", "us", "en", 1, 1)
+    other_source = SerpSource("cluster-a", "restaurant management", "us", "en", 1, 2)
+    page = _page(
+        "page-query-cluster",
+        "<html lang='en'><body><p>Restaurant management software for operators.</p></body></html>",
+        language="en",
+        sources=(page_source,),
+    )
+
+    result = analyze_language(
+        [page], [extract_structure(page)], research_queries=(page_source, other_source)
+    )[0]
+
+    assert [match.source.query for match in result.query_matches] == [
+        "restaurant software", "restaurant management",
+    ]
+    assert [match.match_scope for match in result.query_matches] == [
+        "serp_provenance", "cluster_query",
+    ]
+    assert result.query_matches[1].occurrence_count == 1
+    assert result.token_query_matches[1].token_occurrence_count == 1
 
 
 def test_matches_each_source_query_with_bounded_section_context():

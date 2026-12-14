@@ -39,12 +39,12 @@ Proposed normalized fields:
 - Page identity and provenance copied unchanged, including `page_id`, source relationships, Fetch status/errors, and the query languages represented by those sources.
 - Page language as a BCP 47 language tag when detected/declared; otherwise a null code plus a machine-readable `undetermined` status. Include the method (`lingua` or HTML declaration) and Lingua confidence when a detection result exists. User-facing output may render an unknown status as `не определён`.
 - A page-analysis status distinguishing successful, partial, unavailable, and failed input processing. A known language is not changed to `undetermined` merely because one language-specific operation is unsupported.
-- Text metrics at page and available section level: character/paragraph measurements, raw token count, distinct forms, lexical diversity, original-form and lemma frequencies, and 1–3-grams where Simplemma supports the detected language. Unsupported values are null/omitted with an explicit operation status, not zero.
-- Token and lemma normalized query matches with occurrence counts, section order, and bounded contexts, in addition to exact surface matches. Preserve token/document order and source references.
+- Text metrics at page and available section level: character/paragraph measurements, raw token count, distinct forms, lexical diversity, original-form and lemma frequencies, and 1–3-grams. Tokenization and surface statistics run independently of lemmatizer support; missing lemmas remain null and the lemmatization operation records its limitation.
+- Token and lemma normalized query matches with occurrence counts, section order, and bounded contexts, in addition to exact surface matches. Preserve token/document order and source references. Token `start`/`end` offsets are local to the collapsed-whitespace section text and `token_offset_basis` declares that coordinate system; section order resolves through canonical `sections.jsonl` (`null` is unheaded content).
 - Exact normalized matches for every source query, with occurrence counts, section/heading references, and short source-context snippets. No translation, semantic expansion, or inferred synonyms.
-- A per-operation status distinguishing computed, unsupported-language, unavailable, and undetermined results. Supported operations report computed; unsupported languages retain the detected code and report unsupported rather than fabricated zeroes.
+- A per-operation status distinguishing computed, unsupported-language, unavailable, and undetermined results. Unsupported lemmatization does not disable tokenization, surface frequency, query matching, or n-grams.
 
-No full page text or HTML is included in output. Context snippets are bounded evidence for recorded matches, not a body-text copy.
+Language records do not duplicate the full body text; canonical full text is available through `pages.jsonl`, and fragments through `fragments.jsonl`.
 
 ## Project Structure
 
@@ -67,16 +67,16 @@ All tests are offline and use small local HTML/text fixtures. Cover:
 - One output per input page with exact page IDs, input order, source relationships, query-language provenance, and Fetch outcomes preserved.
 - Content-based language identification taking precedence over both HTML declaration and SERP query language when Lingua returns a confident result; no query-language fallback.
 - Failed detection producing `undetermined`, with no fallback to query language.
-- A detected language with unsupported operations retaining its language code while those operations are explicitly marked unavailable.
+- Unsupported or undetermined languages retaining extracted surface tokens and frequencies while lemmatization is explicitly marked unsupported/undetermined.
 - Unicode and multilingual text, case/normalization behavior, original forms, frequencies, n-grams, and page/section metric consistency where supported.
 - Query matching across all source queries without translation or semantic expansion; matches retain section provenance and bounded context.
-- No complete body-text or HTML copy in output; no network, browser, model download, or external AI call.
+- Full text remains in canonical evidence; no HTML, network, browser, model download, or external AI call.
 - Page-local failures do not discard other pages, and upstream artifacts remain unchanged.
 
 ## Boundaries
 
 - **Always:** Use the detected page language when available; preserve the query language as provenance only; report `undetermined` rather than silently falling back when page-language detection fails; represent unsupported operations explicitly; keep processing local and deterministic; preserve source provenance; retain original word forms and bounded match context.
-- **Ask first:** Add dependencies beyond Lingua and Simplemma; change page/query language precedence; add translation or semantic matching; change output statuses or normalization; persist full body text; add language-specific scoring or quality judgments.
+- **Ask first:** Add dependencies beyond Lingua and Simplemma; change page/query language precedence; add translation or semantic matching; add language-specific scoring or quality judgments.
 - **Never:** Use an LLM/external AI service, send text to a network service, execute page scripts, invent missing language/content, silently label unavailable metrics as zero, or discard a page because a language-specific operation is unsupported.
 
 ## Success Criteria
@@ -86,7 +86,7 @@ All tests are offline and use small local HTML/text fixtures. Cover:
 3. When page-language detection fails, output is explicitly `undetermined`; query language is not substituted.
 4. A detected language remains recorded when an individual operation is unsupported; that operation has an explicit non-success status and no fabricated metric.
 5. Supported measurements, original forms, normalized forms, and exact query matches are deterministic and linked to page/section context.
-6. Outputs contain no full HTML or general body-text dump, and source files remain unchanged.
+6. Language output references canonical text evidence without duplicating it; source files remain unchanged.
 7. Tests run without network access, browser startup, model downloads, or external AI.
 8. Lingua/Simplemma choices follow the documented library-fit review and the user's direct instruction to proceed without further approval.
 

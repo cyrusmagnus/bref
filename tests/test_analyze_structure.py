@@ -23,7 +23,8 @@ def _page(*, html, status="success", ingest_error=None, attempts=1, fetch_error=
 def test_extracts_metadata_and_ordered_heading_tree():
     page = _page(
         html=(
-            '<html lang="pl"><head><title>  Example\n Site </title></head><body>'
+            '<html lang="pl"><head><title>  Example\n Site </title>'
+            '<meta name="description" content=" Page description "></head><body>'
             "<h1>Overview</h1><h3>Deep first</h3><h2>Next section</h2>"
             "<h3>Child</h3></body></html>"
         )
@@ -38,6 +39,7 @@ def test_extracts_metadata_and_ordered_heading_tree():
     assert result.fetch_status == page.fetch_status
     assert result.ingest_error is None
     assert result.title == "Example Site"
+    assert result.meta_description == "Page description"
     assert result.declared_language == "pl"
     assert [heading.text for heading in result.headings] == ["Overview"]
     root = result.headings[0]
@@ -56,6 +58,15 @@ def test_uses_first_nonempty_title_when_multiple_are_present():
     result = extract_structure(page)
 
     assert result.title == "First title"
+
+
+def test_separates_adjacent_inline_elements_in_heading_text():
+    page = _page(html='<h1><a href="/modules">Модули</a><a href="/solutions">Решения</a></h1>')
+
+    result = extract_structure(page)
+
+    assert result.headings[0].text == "Модули Решения"
+    assert [link.text for link in result.links] == ["Модули", "Решения"]
 
 
 def test_extracts_links_in_source_order_without_resolving_destinations():
@@ -154,6 +165,14 @@ def test_extracts_structured_data_and_isolates_malformed_jsonld():
     with pytest.raises(TypeError):
         result.structured_data[2].data["value"] = "mutated"
     assert result.extraction_errors == ("invalid_json_ld",)
+
+
+def test_preload_link_is_not_misclassified_as_rdfa():
+    page = _page(html='<link rel="preload" href="/font.woff2">')
+
+    result = extract_structure(page)
+
+    assert result.structured_data == ()
 
 
 def test_deeply_nested_jsonld_is_a_page_local_error():

@@ -4,6 +4,7 @@ from html.parser import HTMLParser
 from types import MappingProxyType
 
 from bref.analyze.ingest import IngestedPage
+from bref.analyze.text import TEXT_BOUNDARY_TAGS
 from bref.fetch.input import SerpSource
 
 
@@ -60,6 +61,7 @@ class StructurePage:
     structured_data: tuple[StructuredData, ...]
     controls: tuple[Control, ...]
     extraction_errors: tuple[str, ...]
+    meta_description: str | None = None
 
 
 @dataclass
@@ -164,6 +166,7 @@ class _StructureParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.title: str | None = None
+        self.meta_description: str | None = None
         self.declared_language: str | None = None
         self.headings: list[_HeadingBuilder] = []
         self.links: list[Link] = []
@@ -188,6 +191,8 @@ class _StructureParser(HTMLParser):
         self._title_chunks: list[str] | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in TEXT_BOUNDARY_TAGS:
+            self._append_text_boundary()
         attributes = dict(attrs)
         if tag in {"script", "style"}:
             self._raw_text_tag = tag
@@ -195,6 +200,10 @@ class _StructureParser(HTMLParser):
             self.declared_language = attributes["lang"]
         elif tag == "title":
             self._title_chunks = []
+        elif tag == "meta" and self.meta_description is None:
+            name = (attributes.get("name") or attributes.get("property") or "").casefold()
+            if name in {"description", "og:description"} and attributes.get("content"):
+                self.meta_description = _normalize_text(attributes["content"])
         elif tag == "a" and attributes.get("href") is not None:
             self._finish_link()
             self._active_link = _LinkBuilder(attributes["href"])
@@ -244,6 +253,8 @@ class _StructureParser(HTMLParser):
         if tag == "button":
             self._finish_button()
         self._finish_id_captures(tag)
+        if tag in TEXT_BOUNDARY_TAGS:
+            self._append_text_boundary()
 
     def handle_data(self, data: str) -> None:
         if self._active_jsonld is not None:
@@ -283,6 +294,22 @@ class _StructureParser(HTMLParser):
             if self.title is None and title:
                 self.title = title
             self._title_chunks = None
+
+    def _append_text_boundary(self) -> None:
+        if self._active_heading is not None and self._active_heading.text and not self._active_heading.text[-1].isspace():
+            self._active_heading.text += " "
+        captures = []
+        if self._title_chunks is not None:
+            captures.append(self._title_chunks)
+        if self._active_link is not None:
+            captures.append(self._active_link.text)
+        captures.extend(self.controls[index].text for index in self._button_stack)
+        captures.extend(label.text for label in self._label_stack)
+        captures.extend(element.text for element in self._id_stack)
+        captures.extend(element.text for element in self._markup_stack)
+        for chunks in captures:
+            if chunks and chunks[-1] and not chunks[-1][-1].isspace():
+                chunks.append(" ")
 
     def _add_heading(self, level: int) -> _HeadingBuilder:
         while self._heading_stack and self._heading_stack[-1].level >= level:
@@ -361,7 +388,9 @@ class _StructureParser(HTMLParser):
             "prefix",
         }
         value_attributes = {"content", "href", "src", "datetime", "value"}
-        for format_name, markers in (("microdata", microdata), ("rdfa", rdfa)):
+        rdfa_markers = rdfa - {"rel"}
+        formats = (("microdata", microdata), ("rdfa", rdfa_markers))
+        for format_name, markers in formats:
             if markers.intersection(attributes):
                 selected = markers | value_attributes
                 observed = {name: value for name, value in attributes.items() if name in selected}
@@ -472,6 +501,7 @@ def extract_structure(page: IngestedPage) -> StructurePage:
         structured_data=tuple(sorted(parser.structured_data, key=lambda item: item.order)),
         controls=parser.build_controls(),
         extraction_errors=tuple(parser.extraction_errors),
+        meta_description=parser.meta_description,
     )
 
 

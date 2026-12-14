@@ -1,12 +1,15 @@
+import hashlib
 import json
 from dataclasses import replace
 from types import MappingProxyType
 
 import pytest
 
-from bref.analyze.corpus import analyze_corpus
+from bref.analyze.corpus import Keyness, analyze_corpus
+from bref.analyze.document import build_document
 from bref.analyze.export import export_analysis
 from bref.analyze.facts import FactCandidate, FactsPage
+from bref.analyze.ingest import IngestedPage
 from bref.analyze.language import LanguagePage
 from bref.analyze.structure import (
     BlockObservation,
@@ -90,6 +93,24 @@ def _records():
     return (structure, failed_structure), (facts, failed_facts)
 
 
+def _documents(structures):
+    return tuple(
+        build_document(IngestedPage(
+            page_id=page.page_id,
+            url=page.url,
+            final_url=page.final_url,
+            html_path="page.html",
+            html="<h1>Раздел</h1><p>Текст страницы</p>" if page.fetch_status == "success" else None,
+            sources=page.sources,
+            fetch_status=page.fetch_status,
+            fetch_attempts=page.fetch_attempts,
+            fetch_error=page.fetch_error,
+            ingest_error=page.ingest_error,
+        ))
+        for page in structures
+    )
+
+
 def _analysis_records():
     structures, facts = _records()
     languages = tuple(
@@ -123,23 +144,31 @@ def test_exports_ordered_page_structure_language_facts_and_corpus(tmp_path):
     sibling.write_text('{"preserve":true}', encoding="utf-8")
     output = tmp_path / "analysis"
 
-    manifest_path = export_analysis(output, structures, languages, facts, corpus)
+    documents = _documents(structures)
+    manifest_path = export_analysis(output, structures, languages, facts, corpus, documents)
 
     pages = [json.loads(line) for line in (output / "pages.jsonl").read_text(encoding="utf-8").splitlines()]
     structure_rows = [json.loads(line) for line in (output / "structure.jsonl").read_text(encoding="utf-8").splitlines()]
     language_rows = [json.loads(line) for line in (output / "language.jsonl").read_text(encoding="utf-8").splitlines()]
     fact_rows = [json.loads(line) for line in (output / "facts.jsonl").read_text(encoding="utf-8").splitlines()]
+    section_rows = [json.loads(line) for line in (output / "sections.jsonl").read_text(encoding="utf-8").splitlines()]
+    fragment_rows = [json.loads(line) for line in (output / "fragments.jsonl").read_text(encoding="utf-8").splitlines()]
     corpus_row = json.loads((output / "corpus.json").read_text(encoding="utf-8"))
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
     assert [page["page_id"] for page in pages] == ["page-one", "page-two"]
     assert pages[0]["sources"][0]["query"] == "запрос"
     assert pages[0]["title"] == "Заголовок"
+    assert pages[0]["full_text"] == "Раздел Текст страницы"
     assert pages[0]["analysis_status"] == "partial"
     assert pages[0]["language_status"] == "declared"
     assert pages[1]["fetch_status"] == "failed"
     assert pages[1]["fact_extraction_errors"] == []
     assert [row["page_id"] for row in structure_rows] == ["page-one", "page-two"]
+    assert [row["heading"] for row in section_rows] == ["Раздел"]
+    start, end = section_rows[0]["char_start"], section_rows[0]["char_end"]
+    assert pages[0]["full_text"][start:end] == "Раздел Текст страницы"
+    assert [row["text"] for row in fragment_rows] == ["Раздел", "Текст страницы"]
     assert structure_rows[0]["structured_data"][0]["data"] == {"name": "Товар"}
     assert [row["page_id"] for row in language_rows] == ["page-one", "page-two"]
     assert language_rows[0]["character_count"] == 10
@@ -148,19 +177,84 @@ def test_exports_ordered_page_structure_language_facts_and_corpus(tmp_path):
     assert fact_rows[0]["candidate"]["context"] == "Цена — ₽1 250 сегодня."
     assert corpus_row["page_ids"] == ["page-one", "page-two"]
     assert dict(corpus_row["operation_statuses"])["lexical_statistics"] == "unavailable"
-    assert manifest == {
-        "artifacts": [
-            {"filename": "pages.jsonl", "record_count": 2},
-            {"filename": "structure.jsonl", "record_count": 2},
-            {"filename": "language.jsonl", "record_count": 2},
-            {"filename": "facts.jsonl", "record_count": 1},
-            {"filename": "corpus.json", "record_count": 1},
-        ],
-        "page_count": 2,
-        "schema_version": 6,
+    assert corpus_row["keyness"] == []
+    assert (output / "statistics" / "keyness.jsonl").read_text(encoding="utf-8") == ""
+    assert manifest["page_count"] == 2
+    assert manifest["schema_version"] == 7
+    artifact_counts = {row["filename"]: row["record_count"] for row in manifest["artifacts"]}
+    assert artifact_counts == {
+        "pages.jsonl": 2,
+        "structure.jsonl": 2,
+        "sections.jsonl": 1,
+        "fragments.jsonl": 2,
+        "language.jsonl": 2,
+        "facts.jsonl": 1,
+        "corpus.json": 1,
+        "statistics/keyness.jsonl": 0,
+        "statistics/overlaps.jsonl": 0,
+        "research/overview.md": 1,
+        "research/summary.json": 1,
+        "research/competitors.jsonl": 2,
+        "research/corpus_summary.json": 1,
+        "research/data_index.json": 1,
     }
+    research_summary = json.loads((output / "research" / "summary.json").read_text(encoding="utf-8"))
+    overview = (output / "research" / "overview.md").read_text(encoding="utf-8")
+    assert research_summary["top_terms"]["shown_count"] == 0
+    assert "does not interpret meaning" in overview
+    for artifact in manifest["artifacts"]:
+        data = (output / artifact["filename"]).read_bytes()
+        assert artifact["size_bytes"] == len(data)
+        assert artifact["sha256"] == hashlib.sha256(data).hexdigest()
+        assert artifact["format"] == (
+            "jsonl" if artifact["filename"].endswith("jsonl")
+            else "markdown" if artifact["filename"].endswith(".md") else "json"
+        )
     assert sibling.read_text(encoding="utf-8") == '{"preserve":true}'
     assert "Цена — ₽1 250" not in repr(pages)
+
+
+def test_exports_full_keyness_rows_separately_from_corpus_summary(tmp_path):
+    structures, languages, facts, corpus = _analysis_records()
+    corpus = replace(
+        corpus,
+        keyness=(Keyness("page-one", "ru", "тест", 2.5, "page"),),
+    )
+
+    export_analysis(tmp_path / "analysis", structures, languages, facts, corpus, _documents(structures))
+
+    row = json.loads(
+        (tmp_path / "analysis" / "statistics" / "keyness.jsonl")
+        .read_text(encoding="utf-8").splitlines()[0]
+    )
+    corpus_row = json.loads((tmp_path / "analysis" / "corpus.json").read_text(encoding="utf-8"))
+    assert row == {
+        "direction": "page",
+        "document_per_thousand": 0.0,
+        "document_token_count": 0,
+        "language": "ru",
+        "log_likelihood": 2.5,
+        "page_id": "page-one",
+        "reference_corpus_id": "document_vs_remaining_language_corpus",
+        "reference_per_thousand": 0.0,
+        "reference_token_count": 0,
+        "term": "тест",
+        "term_frequency_in_document": 0,
+        "term_frequency_in_reference": 0,
+    }
+    assert corpus_row["keyness"] == []
+
+
+def test_page_status_does_not_inherit_partial_fact_module_status(tmp_path):
+    structures, languages, facts, _ = _analysis_records()
+    languages = tuple(replace(language, analysis_status="complete") for language in languages)
+    corpus = analyze_corpus(structures, languages, facts)
+
+    export_analysis(tmp_path / "analysis", structures, languages, facts, corpus, _documents(structures))
+
+    page = json.loads((tmp_path / "analysis" / "pages.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert page["fact_analysis_status"] == "partial"
+    assert page["analysis_status"] == "complete"
 
 
 def test_serializes_immutable_json_mappings(tmp_path):
@@ -173,7 +267,7 @@ def test_serializes_immutable_json_mappings(tmp_path):
         structures[1],
     )
 
-    export_analysis(tmp_path / "analysis", structures, languages, facts, corpus)
+    export_analysis(tmp_path / "analysis", structures, languages, facts, corpus, _documents(structures))
 
     row = json.loads((tmp_path / "analysis" / "structure.jsonl").read_text(encoding="utf-8").splitlines()[0])
     assert row["structured_data"][0]["data"] == {"name": "Товар"}
@@ -186,9 +280,9 @@ def test_export_is_byte_deterministic_and_replaces_owned_artifacts(tmp_path):
     (output / "pages.jsonl").write_text("old", encoding="utf-8")
     (output / "other.json").write_text("keep", encoding="utf-8")
 
-    export_analysis(output, structures, languages, facts, corpus)
-    first = {name: (output / name).read_bytes() for name in ("pages.jsonl", "structure.jsonl", "language.jsonl", "facts.jsonl", "corpus.json", "analysis.json")}
-    export_analysis(output, structures, languages, facts, corpus)
+    export_analysis(output, structures, languages, facts, corpus, _documents(structures))
+    first = {name: (output / name).read_bytes() for name in ("pages.jsonl", "structure.jsonl", "sections.jsonl", "fragments.jsonl", "language.jsonl", "facts.jsonl", "corpus.json", "analysis.json")}
+    export_analysis(output, structures, languages, facts, corpus, _documents(structures))
     second = {name: (output / name).read_bytes() for name in first}
 
     assert first == second
@@ -203,11 +297,11 @@ def test_rejects_mismatched_or_duplicate_page_ids_before_writing(tmp_path):
     marker.write_text("unchanged", encoding="utf-8")
 
     with pytest.raises(ValueError, match="same page IDs in the same order"):
-        export_analysis(output, structures, languages, facts[::-1], corpus)
+        export_analysis(output, structures, languages, facts[::-1], corpus, _documents(structures))
     with pytest.raises(ValueError, match="unique page IDs"):
         export_analysis(
             output, (structures[0], structures[0]), (languages[0], languages[0]),
-            (facts[0], facts[0]), corpus,
+            (facts[0], facts[0]), corpus, _documents((structures[0], structures[0])),
         )
 
     assert marker.read_text(encoding="utf-8") == "unchanged"
@@ -223,7 +317,7 @@ def test_rejects_non_finite_json_values_without_changing_existing_artifacts(tmp_
     marker.write_text("last-good", encoding="utf-8")
 
     with pytest.raises(ValueError, match="Out of range float values"):
-        export_analysis(output, structures, languages, facts, corpus)
+        export_analysis(output, structures, languages, facts, corpus, _documents(structures))
 
     assert marker.read_text(encoding="utf-8") == "last-good"
     assert sorted(path.name for path in output.iterdir()) == ["analysis.json"]
@@ -249,7 +343,7 @@ def test_write_failure_does_not_publish_manifest_and_cleans_temporary_files(tmp_
     monkeypatch.setattr(export_module.os, "replace", fail_on_second_replace)
 
     with pytest.raises(OSError, match="disk error"):
-        export_analysis(output, structures, languages, facts, corpus)
+        export_analysis(output, structures, languages, facts, corpus, _documents(structures))
 
     assert not (output / "analysis.json").exists()
     assert not list(output.glob("*.tmp"))

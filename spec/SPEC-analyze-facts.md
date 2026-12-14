@@ -37,14 +37,14 @@ Output: exactly one immutable fact-analysis record per input page, including fai
 Candidate evidence fields:
 
 - Page identity and provenance copied unchanged (including page ID, source relationships, Fetch status and errors).
-- A candidate kind identifying the observed expression category (numeric, date/time, price/currency, quantity/unit, or quote).
+- A candidate kind identifying the observed expression category (numeric, date/time, price/currency, quantity/unit, phone, or quote). UZS and common Uzbek sum spellings are recognized; phone spans take precedence over their internal digit sequences.
 - Exact observed text span, without normalization or rewriting. For a quote longer than 240 Unicode code points, emit its first 240-code-point excerpt and set `text_truncated`; do not serialize an unbounded quote/body block.
 - Bounded surrounding text context of at most 240 Unicode code points containing the emitted candidate text as it appeared in the page; set `context_truncated` when the context excerpt is incomplete.
 - Section/heading reference and document order when recoverable from the local HTML/structure input.
 - Candidate extraction method (`surface_pattern`, `locale_dateparser`, or `visible_quote`) and page-level operation status sufficient to distinguish unavailable/unsupported locale-date processing.
 - Page-local extraction errors; one malformed page must not abort unrelated pages.
 
-Do not emit a full DOM, full page text, or unbounded block content. Retain each occurrence in source order; do not merge repetitions or deduplicate candidates in this module.
+This module emits only bounded candidate contexts; the canonical document evidence layer separately stores full extracted text. Retain each occurrence in source order; do not merge repetitions or deduplicate candidates in this module.
 
 ## Project Structure
 
@@ -68,8 +68,8 @@ All tests are offline and use small local HTML/text fixtures. Cover:
 
 - One output per input page in original order, preserving exact page/source/Fetch provenance.
 - Failed Fetch, missing HTML, and upstream errors remain represented without fabricated candidates.
-- Candidate evidence for each approved category, including ambiguous dates/numbers/units that must remain raw rather than be normalized.
-- Exact source span or explicitly marked bounded quote excerpt and context; output contains neither full page text nor HTML or an unbounded quote.
+- Candidate evidence for numbers, dates/times, prices including Uzbek sum, quantities, phones, and quotes, including ambiguous values that must remain raw rather than be normalized.
+- Exact source span or explicitly marked bounded quote excerpt and context; candidate truncation does not itself mark a successful surface-pattern analysis as partial.
 - Document order, repeated occurrences, and heading/section association where available.
 - Malformed HTML or candidate-like text on one page does not discard other pages.
 - No network, browser, model download, LLM/external AI, or input artifact modification.
@@ -77,8 +77,8 @@ All tests are offline and use small local HTML/text fixtures. Cover:
 ## Boundaries
 
 - **Always:** Preserve provenance and input order; return candidates as unverified evidence; retain the exact observed string and context; isolate page-local errors; process only local HTML; explicitly represent unavailable extraction.
-- **Ask first:** Add dependencies beyond Dateparser; normalize or convert values; resolve ambiguous dates/currencies/units; verify claims against outside sources; add semantic/LLM extraction; change the candidate taxonomy or include general unquoted claims; persist full page text.
-- **Never:** Label a candidate as true solely because it was extracted; invent missing values, units, dates, citations, or source relationships; call the network or external AI; silently discard failed pages; emit a complete body-text copy.
+- **Ask first:** Add dependencies beyond Dateparser; normalize or convert values; resolve ambiguous dates/currencies/units; verify claims against outside sources; add semantic/LLM extraction; change the candidate taxonomy or include general unquoted claims.
+- **Never:** Label a candidate as true solely because it was extracted; invent missing values, units, dates, citations, or source relationships; call the network or external AI; silently discard failed pages. Full extracted text is stored only by the canonical document evidence layer.
 
 ## Success Criteria
 
@@ -86,7 +86,7 @@ All tests are offline and use small local HTML/text fixtures. Cover:
 2. Each emitted candidate points to exact observed text or an explicitly marked quote excerpt and bounded source context; it is never represented as verified truth.
 3. Ambiguous values remain raw; this module does not normalize or fill in missing information.
 4. Candidate ordering is deterministic, and page-local failures do not abort unrelated pages.
-5. Outputs contain no complete HTML or general body-text dump, and input artifacts remain unchanged.
+5. Fact rows remain bounded and reference the canonical full-text evidence; source HTML and input artifacts remain unchanged.
 6. Tests pass without network access, browser startup, model downloads, or external AI.
 7. Dateparser 1.5.1 was selected from the reviewed candidates under the user's direct instruction to proceed without further approval; only bounded raw spans are exported.
 

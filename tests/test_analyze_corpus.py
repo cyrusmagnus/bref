@@ -124,8 +124,24 @@ def test_computes_lexical_corpus_metrics_and_query_relevance():
     assert result.query_relevance[0].page_id == "page-one"
     assert result.query_relevance[0].tf_idf_score > 0
     assert result.query_relevance[0].bm25_score > 0
-    assert any(item.left == "hotel" and item.right == "room" for item in result.collocations)
-    assert any(item.page_id == "page-one" and item.term == "room" for item in result.keyness)
+    hotel_room = next(
+        item for item in result.collocations if item.left == "hotel" and item.right == "room"
+    )
+    assert hotel_room.document_frequency == 1
+    assert hotel_room.domain_frequency == 1
+    assert hotel_room.log_likelihood >= 0
+    assert hotel_room.dice == pytest.approx(2 / 3)
+    assert hotel_room.scope == "adjacent_within_sentence_and_block"
+    room_keyness = next(
+        item for item in result.keyness if item.page_id == "page-one" and item.term == "room"
+    )
+    assert room_keyness.term_frequency_in_document == 1
+    assert room_keyness.term_frequency_in_reference == 0
+    assert room_keyness.document_token_count == 3
+    assert room_keyness.reference_token_count == 2
+    assert room_keyness.document_per_thousand == pytest.approx(1000 / 3)
+    assert room_keyness.reference_per_thousand == 0
+    assert room_keyness.reference_corpus_id == "document_vs_remaining_language_corpus"
     assert result.content_overlaps[0].shared_terms == ("hotel",)
     assert dict(result.operation_statuses)["lexical_statistics"] == "computed"
 
