@@ -1,4 +1,9 @@
+import json
+
+from bref.analyze.corpus import analyze_corpus
 from bref.analyze.document import build_document
+from bref.analyze.export import export_analysis
+from bref.analyze.facts import analyze_facts
 from bref.analyze.ingest import IngestedPage
 from bref.analyze.language import analyze_language, find_kwic
 from bref.analyze.research import _keyphrase_artifacts
@@ -50,6 +55,44 @@ def test_yake_candidates_are_boundary_safe_and_link_to_kwic_occurrences(monkeypa
     assert candidate["occurrence_count"] == len(occurrences) > 0
     assert candidate["occurrence_ids"] == tuple(item.occurrence_id for item in occurrences)
     assert candidate["parameters"]["n"] == 5
+
+
+def test_analyze_exports_structural_markdown_and_resolvable_geo_evidence(tmp_path, monkeypatch):
+    import bref.analyze.language as language_module
+
+    monkeypatch.setattr(language_module, "_identify_language", lambda _text, _declared: ("en", "detected", "test", 1.0))
+    page = _page("en", "")
+    html = '''<html lang="en"><body><main><h1>Research</h1><h2>How does it work?</h2>
+    <p>It works with <a href="https://source.example.org/guide">an external source</a>.</p>
+    <dl><dt>Automation</dt><dd>A process handled by software.</dd></dl>
+    <blockquote>A quoted statement.</blockquote><p>Costs 250 AED.</p>
+    <table><tr><th>Plan</th><th>Price</th></tr><tr><td>Basic</td><td>250 AED</td></tr></table>
+    <ol><li>Install<ul><li>Configure</li></ul></li><li>Launch</li></ol>
+    <details><summary>More details</summary><p>Additional description.</p></details>
+    <script type="application/ld+json">{"@context":"https://schema.org","@type":"FAQPage","mainEntity":[{"@type":"Question","name":"How?"}]}</script>
+    </main></body></html>'''
+    page = IngestedPage(**{**page.__dict__, "html": html})
+    document = build_document(page)
+    structure = extract_structure(page, document)
+    language = analyze_language([page], [structure], [document])[0]
+    facts = analyze_facts([page], [structure], [language], [document])
+    corpus = analyze_corpus([structure], [language], facts)
+    output = tmp_path / "analysis"
+
+    export_analysis(output, [structure], [language], facts, corpus, [document])
+
+    geo = [json.loads(line) for line in (output / "research/evidence/geo-aeo.jsonl").read_text(encoding="utf-8").splitlines()]
+    kinds = {item["observation_type"] for item in geo}
+    assert {"question_heading", "section_first_paragraph", "section_first_sentence", "definition_term", "definition_description", "quote", "numeric_candidate", "table", "ordered_list", "unordered_list", "details_summary", "faq_schema"} <= kinds
+    for item in geo:
+        if "document_char_start" in item:
+            assert document.text[item["document_char_start"]:item["document_char_end"]] == item["raw_value"]
+    markdown = next((output / "research/structured_pages").glob("*.md")).read_text(encoding="utf-8")
+    assert "1. Install" in markdown and "  - Configure" in markdown
+    assert "| Plan | Price |" in markdown
+    assert "[an external source](https://source.example.org/guide)" in markdown
+    assert "> A quoted statement." in markdown
+    assert "serp_provenance:" in markdown
 
 
 def test_yake_reports_unsupported_stopword_language_without_fallback():

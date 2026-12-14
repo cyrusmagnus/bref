@@ -135,6 +135,15 @@ class TokenQueryMatch:
 
 
 @dataclass(frozen=True)
+class SegmentationSegment:
+    document_char_start: int
+    document_char_end: int
+    language: str | None
+    method: str
+    quality: str
+
+
+@dataclass(frozen=True)
 class LanguagePage:
     page_id: str
     url: str
@@ -171,6 +180,8 @@ class LanguagePage:
     tokenizer_version: str | None = None
     segmentation_quality_status: str = "unavailable"
     token_unit: str = "unavailable"
+    tokenization_warnings: tuple[str, ...] = ()
+    segmentation_segments: tuple[SegmentationSegment, ...] = ()
 
 
 _MAX_CONTEXT_LENGTH = 160
@@ -361,28 +372,32 @@ def analyze_language(
                 surface_blocks.setdefault(section_order, []).append(fragment)
         lemmatizer_available = _simplemma_supports_language(language_code)
         fragment_boundaries = _fragment_boundaries(document, source_offsets)
-        token_occurrences, source_tokens, term_frequencies, lemma_frequencies, ngram_frequencies = (
-            _analyze_lexical(
-                section_texts,
-                language_code if lemmatizer_available else None,
-                fragment_boundaries,
-                source_offsets,
-                section_ids,
-                document.fragments,
-                max_ngram_size,
-                page.page_id,
-                document.text,
-                language_code,
+        with warnings.catch_warnings(record=True) as captured_warnings:
+            warnings.simplefilter("always", RuntimeWarning)
+            token_occurrences, source_tokens, term_frequencies, lemma_frequencies, ngram_frequencies = (
+                _analyze_lexical(
+                    section_texts,
+                    language_code if lemmatizer_available else None,
+                    fragment_boundaries,
+                    source_offsets,
+                    section_ids,
+                    document.fragments,
+                    max_ngram_size,
+                    page.page_id,
+                    document.text,
+                    language_code,
+                )
             )
-        )
-        query_matches = _match_queries(
-            page.page_id, document.text, query_sources, surface_blocks, token_occurrences
-        )
-        token_query_matches = _match_token_queries(
-            query_sources, section_texts, token_occurrences,
-            language_code if lemmatizer_available else None, page.page_id, document.text,
-            tokenizer_language_code=language_code,
-        )
+            query_matches = _match_queries(
+                page.page_id, document.text, query_sources, surface_blocks, token_occurrences
+            )
+            token_query_matches = _match_token_queries(
+                query_sources, section_texts, token_occurrences,
+                language_code if lemmatizer_available else None, page.page_id, document.text,
+                tokenizer_language_code=language_code,
+            )
+        tokenization_warnings = tuple(dict.fromkeys(str(item.message) for item in captured_warnings))
+        segmentation_segments = _segmentation_segments(document.text, language_code)
         token_count = len(token_occurrences) if token_occurrences is not None else None
         if token_occurrences is not None:
             tokens_by_section: dict[int | None, list[TokenOccurrence]] = {}
@@ -408,7 +423,7 @@ def analyze_language(
             ("language_identification", language_status),
             ("text_metrics", "computed"),
             ("exact_surface_query_match", "computed" if page.sources else "not_applicable"),
-            ("tokenization", "computed"),
+            ("tokenization", "partial" if tokenization_warnings else "computed"),
             ("lemmatization", "computed" if lemmatizer_available else _unsupported_status(language_code)),
             ("ngrams", "computed"),
         )
@@ -426,7 +441,7 @@ def analyze_language(
                 fetch_attempts=page.fetch_attempts,
                 fetch_error=page.fetch_error,
                 ingest_error=page.ingest_error,
-                analysis_status="complete",
+                analysis_status="partial" if tokenization_warnings else "complete",
                 character_count=sum(item.character_count for item in metrics),
                 paragraph_count=sum(item.paragraph_count for item in metrics),
                 sections=metrics,
@@ -452,6 +467,8 @@ def analyze_language(
                 tokenizer_version=tokenizer_version,
                 segmentation_quality_status=segmentation_quality,
                 token_unit=token_unit,
+                tokenization_warnings=tokenization_warnings,
+                segmentation_segments=segmentation_segments,
             )
         )
     return tuple(results)
@@ -558,6 +575,14 @@ def _normalize_with_offsets(text: str, document_start: int) -> tuple[str, tuple[
 def _segmentation_metadata(
     text: str, language_code: str | None
 ) -> tuple[str, str, str, str]:
+    discovered = tuple(dict.fromkeys(adapter for _, _, adapter in _script_runs(text, language_code) if adapter))
+    declared = (language_code or "").split("-")[0].lower()
+    if len(discovered) > 1 or any(adapter != declared for adapter in discovered):
+        methods = tuple(_SEGMENTER_METADATA[adapter] for adapter in discovered)
+        method = "+".join(item[0] for item in methods) or "simplemma.simple_tokenizer"
+        distributions = tuple(dict.fromkeys(item[1] for item in methods))
+        versions = ";".join(f"{distribution}={version(distribution)}" for distribution in distributions)
+        return method, "mixed", "mixed_script_word_segmentation", versions
     adapter = _segmenter_language(text, language_code)
     if adapter is not None:
         method, distribution, quality = _SEGMENTER_METADATA[adapter]
@@ -658,15 +683,27 @@ def _kiwi():
 
 
 def _tokenize_with_offsets(text: str, language_code: str | None) -> list[tuple[str, int, int]]:
+    runs = _script_runs(text, language_code)
+    if len({adapter for _, _, adapter in runs if adapter is not None}) > 1 or any(
+        adapter is not None and adapter != (language_code or "").split("-")[0].lower()
+        for _, _, adapter in runs
+    ):
+        raw = []
+        for start, end, adapter in runs:
+            segment = text[start:end]
+            spans = _tokenize_single(segment, adapter or language_code)
+            raw.extend((form, start + left, start + right) for form, left, right in spans)
+    else:
+        raw = _tokenize_single(text, language_code)
+    return _recover_uncovered_tokens(text, raw, language_code)
+
+
+def _tokenize_single(text: str, language_code: str | None) -> list[tuple[str, int, int]]:
     adapter = _segmenter_language(text, language_code)
     if adapter == "zh":
         import jieba
 
-        return [
-            (word, start, end)
-            for word, start, end in jieba.tokenize(text, HMM=False)
-            if word and not word.isspace()
-        ]
+        return [(word, start, end) for word, start, end in jieba.tokenize(text, HMM=False) if word and not word.isspace()]
     if adapter == "ja":
         from tinysegmenter import TinySegmenter
 
@@ -680,10 +717,86 @@ def _tokenize_with_offsets(text: str, language_code: str | None) -> list[tuple[s
     if adapter == "th":
         from pythainlp.tokenize import word_tokenize
 
-        return _align_tokens(
-            text, word_tokenize(text, engine="newmm", keep_whitespace=False)
-        )
+        return _align_tokens(text, word_tokenize(text, engine="newmm", keep_whitespace=False))
     return _align_tokens(text, _grapheme_fallback_tokens(text))
+
+
+def _script_runs(text: str, language_code: str | None):
+    language = (language_code or "").split("-")[0].lower()
+    has_kana = any(0x3040 <= ord(character) <= 0x30FF or 0x31F0 <= ord(character) <= 0x31FF for character in text)
+    japanese = language == "ja" or (language != "zh" and has_kana)
+    labels = []
+    for character in text:
+        codepoint = ord(character)
+        if 0x0E00 <= codepoint <= 0x0E7F:
+            labels.append("th")
+        elif 0x1100 <= codepoint <= 0x11FF or 0xAC00 <= codepoint <= 0xD7AF:
+            labels.append("ko")
+        elif 0x3040 <= codepoint <= 0x30FF or 0x31F0 <= codepoint <= 0x31FF:
+            labels.append("ja")
+        elif 0x3400 <= codepoint <= 0x9FFF or 0xF900 <= codepoint <= 0xFAFF:
+            labels.append("ja" if japanese else "zh")
+        else:
+            labels.append(None)
+    runs = []
+    start = 0
+    for index in range(1, len(text) + 1):
+        if index == len(text) or labels[index] != labels[start]:
+            runs.append((start, index, labels[start]))
+            start = index
+    return runs
+
+
+def _segmentation_segments(text: str, language_code: str | None):
+    segments = []
+    for start, end, script_language in _script_runs(text, language_code):
+        adapter = script_language or _segmenter_language(text[start:end], language_code)
+        if adapter in _SEGMENTER_METADATA:
+            method, _, quality = _SEGMENTER_METADATA[adapter]
+        else:
+            method, quality = "simplemma.simple_tokenizer", "baseline_or_fallback"
+        segments.append(SegmentationSegment(start, end, adapter, method, quality))
+    return tuple(segments)
+
+
+def _fallback_gap_tokens(gap: str):
+    if any(_is_unspaced_script(character) for character in gap):
+        forms = _grapheme_fallback_tokens(gap)
+    else:
+        forms = simplemma.simple_tokenizer(gap)
+    return _align_tokens(gap, forms)
+
+
+def _recover_uncovered_tokens(text: str, spans: Sequence[tuple[str, int, int]], language_code: str | None):
+    ordered = sorted(spans, key=lambda span: (span[1], span[2]))
+    recovered = []
+    cursor = 0
+    gap_count = 0
+    overlap_count = 0
+    for _, start, end in ordered:
+        if start < cursor:
+            overlap_count += 1
+            continue
+        if start > cursor:
+            gap = text[cursor:start]
+            if gap.strip():
+                gap_count += 1
+                recovered.extend((form, cursor + left, cursor + right) for form, left, right in _fallback_gap_tokens(gap))
+        if end > start:
+            recovered.append((text[start:end], start, end))
+            cursor = end
+    if cursor < len(text):
+        gap = text[cursor:]
+        if gap.strip():
+            gap_count += 1
+            recovered.extend((form, cursor + left, cursor + right) for form, left, right in _fallback_gap_tokens(gap))
+    if gap_count or overlap_count:
+        warnings.warn(
+            f"Token coverage recovery used fallback for {gap_count} gap(s); skipped {overlap_count} overlapping span(s).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    return sorted(recovered, key=lambda span: (span[1], span[2]))
 
 
 def _align_tokens(text: str, forms: Sequence[str]) -> list[tuple[str, int, int]]:

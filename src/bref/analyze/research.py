@@ -7,6 +7,8 @@ from hashlib import sha256
 from importlib import resources
 from urllib.parse import urlsplit
 
+import tldextract
+
 from bref.analyze.corpus import CorpusAnalysis
 from bref.analyze.document import CanonicalDocument
 from bref.analyze.facts import FactsPage
@@ -33,16 +35,17 @@ def build_research_artifacts(
     keyphrases, keyphrase_statuses = _keyphrase_artifacts(
         languages, documents, summary_limit
     )
+    evidence = _evidence_views(structures, facts, documents_by_id, languages_by_id)
     successful = sum(page.fetch_status == "success" for page in structures)
     terms = sorted(
-        corpus.term_statistics,
+        (item for item in corpus.term_statistics if item.corpus_id is None),
         key=lambda item: (
             -item.collection_frequency, -item.document_frequency,
             item.language, item.representation, item.term,
         ),
     )
     ngrams = sorted(
-        corpus.ngram_statistics,
+        (item for item in corpus.ngram_statistics if item.corpus_id is None),
         key=lambda item: (
             -item.occurrence_count, -item.document_frequency,
             item.language, item.representation, item.n, item.term,
@@ -155,6 +158,7 @@ def build_research_artifacts(
             },
         ),
         "top_terms_by_corpus": _top_terms_by_corpus(corpus, summary_limit),
+        "evidence": {name: {"observation_count": len(rows), "full_data_reference": f"research/evidence/{name}.jsonl"} for name, rows in evidence.items()},
         "data_index": "research/data_index.json",
     }
     corpus_summary = {
@@ -162,9 +166,12 @@ def build_research_artifacts(
         "successful_fetch_count": successful,
         "language_declarations": dict(corpus.language_declarations),
         "token_count": sum(page.token_count or 0 for page in languages),
-        "term_count": len(corpus.term_statistics),
-        "ngram_count": len(corpus.ngram_statistics),
-        "collocation_count": len(corpus.collocations),
+        "term_count": sum(item.corpus_id is None for item in corpus.term_statistics),
+        "composite_term_statistic_count": sum(item.corpus_id is not None for item in corpus.term_statistics),
+        "ngram_count": sum(item.corpus_id is None for item in corpus.ngram_statistics),
+        "composite_ngram_statistic_count": sum(item.corpus_id is not None for item in corpus.ngram_statistics),
+        "collocation_count": sum(item.corpus_id is None for item in corpus.collocations),
+        "composite_collocation_count": sum(item.corpus_id is not None for item in corpus.collocations),
         "cooccurrence_count": len(corpus.cooccurrences),
         "corpus_definition_count": len(corpus.corpus_definitions),
         "scoped_term_count": len(corpus.scoped_term_statistics),
@@ -172,6 +179,8 @@ def build_research_artifacts(
         "query_relevance_count": len(corpus.query_relevance),
         "fact_candidate_count": sum(len(page.candidates) for page in facts),
         "keyphrase_candidate_count": len(keyphrases),
+        "evidence_observation_counts": {name: len(rows) for name, rows in evidence.items()},
+        "evidence_full_data_references": {name: f"research/evidence/{name}.jsonl" for name in evidence},
         "keyphrase_operation_statuses": keyphrase_statuses,
         "operation_statuses": dict(corpus.operation_statuses),
     }
@@ -198,9 +207,9 @@ def build_research_artifacts(
                 ("pages.jsonl", "JSONL", "one page", "page_id", ("section_id", "fragment_id"), "Fetch provenance plus canonical visible text", "Extracted text is not raw HTML."),
                 ("research/pages/<stable-page-hash>.md", "Markdown", "one successful or failed page with a canonical document", "page_id", ("url", "final_url"), "Frontmatter plus a dynamically fenced verbatim canonical visible-text block", "The Markdown page body is extracted text, not source HTML; the frontmatter includes its SHA-256 and code-point length."),
                 ("research/structured_pages/<stable-page-hash>.md", "Markdown", "one canonical page with section and fragment references", "page_id", ("section_id", "fragment_id"), "Deterministic heading and fragment rendering from canonical document fragments", "A readable structural view; canonical text and manifest checksums remain authoritative."),
-                ("research/evidence/commercial.jsonl", "JSONL", "one observed commercial evidence item", "page_id + source_id", ("candidate_id",), "Raw price/currency/quantity/numeric candidate references", "Evidence only; values are not normalized or verified."),
+                ("research/evidence/commercial.jsonl", "JSONL", "one observed commercial evidence item", "page_id + source_id", ("candidate_id",), "Explicit price/quantity candidates and observed schema/control/contact/table evidence", "Numeric candidates are included only when currency/unit or commercial-context evidence is present."),
                 ("research/evidence/authorship.jsonl", "JSONL", "one authorship-related metadata or structured-data observation", "page_id + source_id", ("source_artifact",), "Observed author metadata and raw structured data", "Presence does not verify authorship."),
-                ("research/evidence/geo-aeo.jsonl", "JSONL", "one GEO/AEO-related structured-data observation", "page_id + source_id", ("source_artifact",), "Observed FAQ/Q&A/HowTo structured data", "Hreflang is represented separately as international SEO metadata; no quality score is inferred."),
+                ("research/evidence/geo-aeo.jsonl", "JSONL", "one GEO/AEO-related structured-data observation", "page_id + source_id", ("source_artifact",), "Observed questions, section boundaries, definitions, quotes, facts, lists, tables and FAQ/Q&A/HowTo schema", "Observations are not ranked or interpreted; hreflang is separate international SEO metadata."),
                 ("research/evidence/international-seo.jsonl", "JSONL", "one international SEO observation", "page_id + source_id", ("source_artifact",), "Observed hreflang metadata", "Hreflang is not evidence of generative-search optimization."),
                 ("sections.jsonl", "JSONL", "one heading section or optional unheaded section", "section_id", ("page_id", "fragment_id"), "Heading order and text offsets into pages.full_text", "A null section order identifies unheaded content."),
                 ("fragments.jsonl", "JSONL", "one structural or atomic text fragment", "fragment_id", ("page_id", "section_id", "child_fragment_ids"), "Canonical source spans with atomic/container roles", "Only atomic fragments form the non-overlapping text cover; structural containers may overlap descendants."),
@@ -209,7 +218,8 @@ def build_research_artifacts(
                 ("corpus.json", "JSON", "one corpus aggregate", "page_ids", ("page_id",), "Frequency, TF-IDF, BM25, PMI, scoped corpora and overlap", "Scoped term records identify language/surface and zone/page membership; Full Keyness rows are in statistics/keyness.jsonl."),
                 ("statistics/keyness.jsonl", "JSONL", "one page-term comparison", "page_id + term", ("language",), "Log-likelihood against rest of analyzed corpus", "Not a comparison with the language or web at large."),
                 ("statistics/overlaps.jsonl", "JSONL", "one exact duplicate group or fuzzy candidate pair", "content_hash or fragment_ids", ("page_id", "fragment_id"), "Exact SHA-256 and RapidFuzz ratio candidate matches", "Fuzzy rows use shingle candidate generation; similarity is not semantic equivalence."),
-                ("research/keyphrases.jsonl", "JSONL", "one YAKE phrase candidate", "candidate_id", ("page_id", "section_id", "occurrence_ids"), "YAKE on boundary-separated surface-token segments", "Lower scores rank higher; candidates are heuristic and require linked exact KWIC occurrences."),
+                ("research/keyphrases.jsonl", "JSONL", "one YAKE phrase candidate", "candidate_id", ("page_id", "section_id", "occurrence_ids"), "YAKE on canonical page/main/section text with exact KWIC linking when available", "Lower scores rank higher; unlinked scores are retained without fabricated occurrence IDs."),
+                ("research/analysis_status.json", "JSON", "per-operation research status and coverage", "operation_name", ("page_id", "dataset_reference"), "Status and coverage derived from page and artifact availability", "An empty evidence set may still have computed status."),
                 ("research/keyphrase_status.jsonl", "JSONL", "one page keyphrase-operation status", "page_id", ("language",), "YAKE availability/status per page", "Unsupported stopword languages are reported, not silently analyzed using an unrelated stopword list."),
                 ("research/overview.md", "Markdown", "one deterministic overview", None, ("page_id",), "Template-generated", "Contains no LLM interpretation or recommendations."),
                 ("research/summary.json", "JSON", "one compact summary", None, ("page_id",), "Deterministic configurable top-N ordering with per-language term/ngram previews", "Per-language previews point to complete corpus data; legacy all-language previews are explicitly marked non-comparable."),
@@ -221,7 +231,6 @@ def build_research_artifacts(
         ]
     }
     overview = _overview(structures, corpus, successful, query_rows)
-    evidence = _evidence_views(structures, facts)
     return {
         "research/overview.md": overview,
         "research/summary.json": summary,
@@ -230,6 +239,7 @@ def build_research_artifacts(
         "research/data_index.json": data_index,
         "research/keyphrases.jsonl": keyphrases,
         "research/keyphrase_status.jsonl": keyphrase_statuses,
+        "research/analysis_status.json": _research_operation_statuses(structures, languages, corpus, keyphrase_statuses, evidence, documents_by_id),
         "research/evidence/commercial.jsonl": evidence["commercial"],
         "research/evidence/authorship.jsonl": evidence["authorship"],
         "research/evidence/geo-aeo.jsonl": evidence["geo-aeo"],
@@ -238,106 +248,189 @@ def build_research_artifacts(
     }
 
 
-def _evidence_views(structures, facts):
+def _sentence_spans(text, start, end):
+    segment = text[start:end]
+    result = []
+    cursor = 0
+    for boundary in re.finditer(r"(?<=[.!?。！？؟])\s+", segment):
+        left = cursor
+        right = boundary.start()
+        while left < right and segment[left].isspace(): left += 1
+        while right > left and segment[right - 1].isspace(): right -= 1
+        if left < right: result.append((start + left, start + right, segment[left:right]))
+        cursor = boundary.end()
+    left, right = cursor, len(segment)
+    while left < right and segment[left].isspace(): left += 1
+    while right > left and segment[right - 1].isspace(): right -= 1
+    if left < right: result.append((start + left, start + right, segment[left:right]))
+    return result
+
+
+def _evidence_views(structures, facts, documents_by_id=None, languages_by_id=None):
     fact_rows = {page.page_id: page for page in facts}
+    documents_by_id = documents_by_id or {}
+    languages_by_id = languages_by_id or {}
     evidence = {"commercial": [], "authorship": [], "geo-aeo": [], "international-seo": []}
-    commercial_kinds = {"numeric", "price", "currency", "quantity"}
+    commercial_kinds = {"price", "currency", "quantity"}
     geo_types = {"FAQPage", "QAPage", "HowTo"}
     commercial_types = {"Product", "Offer", "Service", "Review", "AggregateRating", "LocalBusiness"}
     for page in structures:
+        doc = documents_by_id.get(page.page_id)
+        lang = languages_by_id.get(page.page_id)
+        language = lang.language_code if lang else page.declared_language
+        def observe(kind, source_id, source_artifact, method, *, section_id=None, fragment_id=None, start=None, end=None, zone=None, raw=None, _page_id=page.page_id, _language=language, **extra):
+            row = {"observation_id": f"{_page_id}:{kind}:{source_id}", "page_id": _page_id,
+                   "section_id": section_id, "fragment_id": fragment_id, "sentence_id": extra.pop("sentence_id", None),
+                   "observation_type": kind, "extraction_method": method, "language": _language,
+                   "content_zone": zone, "source_artifact": source_artifact, "source_id": source_id}
+            if start is not None: row.update(document_char_start=start, document_char_end=end)
+            if raw is not None: row["raw_value"] = raw
+            row.update(extra)
+            evidence["geo-aeo"].append(row)
         for candidate in fact_rows[page.page_id].candidates:
-            if candidate.kind in commercial_kinds:
-                evidence["commercial"].append({
-                    "page_id": page.page_id,
-                    "source_id": candidate.candidate_id or f"{page.page_id}:candidate:{candidate.order}",
-                    "source_artifact": "facts.jsonl",
-                    "kind": candidate.kind,
-                    "raw_value": candidate.text,
-                    "context": candidate.context,
-                    "section_id": candidate.section_id,
-                    "fragment_id": candidate.fragment_id,
-                })
+            commercial_context = bool(re.search(r"\b(price|cost|fee|rating|score|cena|koszt|цена|стоимость)\b", candidate.context, re.IGNORECASE))
+            if candidate.kind in commercial_kinds or candidate.kind == "numeric" and (candidate.currency or candidate.unit or commercial_context):
+                evidence["commercial"].append({"page_id": page.page_id, "source_id": candidate.candidate_id,
+                    "source_artifact": "facts.jsonl", "candidate_id": candidate.candidate_id,
+                    "observation_type": "explicit_price_or_quantity_candidate", "extraction_method": candidate.method,
+                    "kind": candidate.kind, "raw_value": candidate.text, "normalized_value": candidate.normalized_value,
+                    "currency": candidate.currency, "unit": candidate.unit,
+                    "normalization_status": candidate.normalization_status, "context": candidate.context,
+                    "section_id": candidate.section_id, "fragment_id": candidate.fragment_id,
+                    "document_char_start": candidate.document_char_start, "document_char_end": candidate.document_char_end})
+            if doc and candidate.kind in {"numeric", "price", "currency", "quantity", "percentage", "numeric_range"}:
+                observe("numeric_candidate", candidate.candidate_id or str(candidate.order), "facts.jsonl", candidate.method,
+                        section_id=candidate.section_id, fragment_id=candidate.fragment_id,
+                        start=candidate.document_char_start, end=candidate.document_char_end, zone=candidate.zone,
+                        raw=candidate.text, normalization_status=candidate.normalization_status,
+                        normalized_value=candidate.normalized_value)
+            if doc and candidate.kind == "date_time":
+                evidence["authorship"].append({"page_id": page.page_id, "source_id": candidate.candidate_id,
+                    "source_artifact": "facts.jsonl", "observation_type": "date_candidate",
+                    "extraction_method": candidate.method, "raw_value": candidate.text,
+                    "section_id": candidate.section_id, "fragment_id": candidate.fragment_id,
+                    "document_char_start": candidate.document_char_start, "document_char_end": candidate.document_char_end,
+                    "normalization_status": candidate.normalization_status})
         for item in page.metadata:
-            if item.name in {"author", "article:author", "og:article:author"}:
-                evidence["authorship"].append({
-                    "page_id": page.page_id,
-                    "source_id": f"{page.page_id}:metadata:{item.order}",
-                    "source_artifact": "structure.jsonl:metadata",
-                    "source": item.source,
-                    "raw_value": item.value,
-                })
+            if item.name in {"author", "article:author", "og:article:author", "publisher", "article:publisher", "date", "datepublished", "article:published_time", "datecreated", "datemodified", "article:modified_time", "editor"}:
+                evidence["authorship"].append({"page_id": page.page_id, "source_id": f"{page.page_id}:metadata:{item.order}",
+                    "source_artifact": "structure.jsonl:metadata", "observation_type": item.name,
+                    "extraction_method": item.source, "source": item.source, "raw_value": item.value,
+                    "resolved_value": item.resolved_value})
             if item.name == "hreflang":
-                evidence["international-seo"].append({
-                    "page_id": page.page_id,
-                    "source_id": f"{page.page_id}:metadata:{item.order}",
-                    "source_artifact": "structure.jsonl:metadata",
-                    "source": item.source,
-                    "raw_value": item.value,
-                    "resolved_value": item.resolved_value,
-                })
+                evidence["international-seo"].append({"page_id": page.page_id,
+                    "source_id": f"{page.page_id}:metadata:{item.order}", "source_artifact": "structure.jsonl:metadata",
+                    "observation_type": "hreflang", "extraction_method": item.source,
+                    "raw_value": item.value, "resolved_value": item.resolved_value})
         for control in page.controls:
-            evidence["commercial"].append({
-                "page_id": page.page_id,
-                "source_id": control.control_id or f"{page.page_id}:control:{len(evidence['commercial'])}",
-                "source_artifact": "structure.jsonl:controls",
-                "extraction_method": "canonical_control_observation",
-                "observation_type": "form_or_button",
-                "tag": control.tag,
-                "labels": control.labels,
-                "fragment_id": None,
-            })
+            evidence["commercial"].append({"page_id": page.page_id, "source_id": control.control_id,
+                "source_artifact": "structure.jsonl:controls", "extraction_method": "canonical_control_observation",
+                "observation_type": "form_or_button", "tag": control.tag, "labels": control.labels,
+                "fragment_id": None, "reason_no_text_fragment": "control text was not linked to a canonical fragment"})
         for link in page.links:
             if link.link_type in {"email", "phone", "tel"} or link.href.startswith(("mailto:", "tel:")):
-                evidence["commercial"].append({
-                    "page_id": page.page_id,
-                    "source_id": link.link_id or f"{page.page_id}:link:{len(evidence['commercial'])}",
-                    "source_artifact": "structure.jsonl:links",
-                    "extraction_method": "canonical_link_observation",
-                    "observation_type": "contact_link",
-                    "raw_value": link.href,
-                    "fragment_id": link.fragment_id,
-                    "section_id": link.section_id,
-                })
+                evidence["commercial"].append({"page_id": page.page_id, "source_id": link.link_id,
+                    "source_artifact": "structure.jsonl:links", "extraction_method": "canonical_link_observation",
+                    "observation_type": "contact_link", "raw_value": link.href, "link_text": link.text,
+                    "fragment_id": link.fragment_id, "section_id": link.section_id})
+            if "author" in link.rel or link.registered_domain:
+                evidence["authorship"].append({"page_id": page.page_id, "source_id": link.link_id,
+                    "source_artifact": "structure.jsonl:links", "extraction_method": "canonical_link_observation",
+                    "observation_type": "author_link" if "author" in link.rel else "external_source_link",
+                    "raw_value": link.href, "link_text": link.text, "section_id": link.section_id,
+                    "fragment_id": link.fragment_id, "registered_domain": link.registered_domain})
         for table in page.tables:
-            evidence["commercial"].append({
-                "page_id": page.page_id,
-                "source_id": table.table_id,
-                "source_artifact": "structure.jsonl:tables",
-                "extraction_method": "canonical_table_observation",
-                "observation_type": "table_candidate",
-                "fragment_ids": table.fragment_ids,
-                "section_id": table.section_id,
-            })
+            evidence["commercial"].append({"page_id": page.page_id, "source_id": table.table_id,
+                "source_artifact": "structure.jsonl:tables", "extraction_method": "canonical_table_observation",
+                "observation_type": "table_candidate", "fragment_ids": table.fragment_ids,
+                "section_id": table.section_id})
+        for listing in page.lists:
+            observe("ordered_list" if listing.kind in {"ordered", "ol"} else "unordered_list", listing.list_id,
+                    "structure.jsonl:lists", "canonical_list_observation", section_id=listing.section_id,
+                    item_ids=tuple(item.item_id for item in listing.items), parent_list_id=listing.parent_list_id,
+                    parent_item_id=listing.parent_item_id)
         for item in page.structured_data:
             types = _structured_types(item.data)
-            if types.intersection({"Person", "Organization"}) or _contains_key(item.data, "author"):
-                evidence["authorship"].append({
-                    "page_id": page.page_id,
-                    "source_id": f"{page.page_id}:structured:{item.order}",
-                    "source_artifact": "structure.jsonl:structured_data",
-                    "format": item.format,
-                    "types": tuple(sorted(types)),
-                    "raw_value": item.data,
-                })
+            if types.intersection({"Person", "Organization"}) or _contains_key(item.data, "author") or _contains_key(item.data, "publisher"):
+                evidence["authorship"].append({"page_id": page.page_id, "source_id": f"{page.page_id}:structured:{item.order}",
+                    "source_artifact": "structure.jsonl:structured_data", "observation_type": "authorship_schema",
+                    "extraction_method": item.format, "types": tuple(sorted(types)), "raw_value": item.data})
             if types.intersection(commercial_types):
-                evidence["commercial"].append({
-                    "page_id": page.page_id,
-                    "source_id": f"{page.page_id}:structured:{item.order}",
-                    "source_artifact": "structure.jsonl:structured_data",
-                    "extraction_method": item.format,
-                    "observation_type": "commercial_schema",
-                    "types": tuple(sorted(types.intersection(commercial_types))),
-                    "raw_value": item.data,
-                })
+                evidence["commercial"].append({"page_id": page.page_id, "source_id": f"{page.page_id}:structured:{item.order}",
+                    "source_artifact": "structure.jsonl:structured_data", "extraction_method": item.format,
+                    "observation_type": "commercial_schema", "types": tuple(sorted(types.intersection(commercial_types)),),
+                    "raw_value": item.data})
             if types.intersection(geo_types) or _contains_key(item.data, "speakable"):
-                evidence["geo-aeo"].append({
-                    "page_id": page.page_id,
-                    "source_id": f"{page.page_id}:structured:{item.order}",
-                    "source_artifact": "structure.jsonl:structured_data",
-                    "format": item.format,
-                    "types": tuple(sorted(types)),
-                    "raw_value": item.data,
-                })
+                evidence["geo-aeo"].append({"page_id": page.page_id, "source_id": f"{page.page_id}:structured:{item.order}",
+                    "source_artifact": "structure.jsonl:structured_data", "extraction_method": item.format,
+                    "observation_type": "faq_schema" if "FAQPage" in types else "question_answer_schema",
+                    "types": tuple(sorted(types)), "raw_value": item.data})
+        if doc is None: continue
+        fragments = {item.fragment_id: item for item in doc.fragments}
+        for section in doc.sections:
+            if section.heading.strip().endswith("?"):
+                observe("question_heading", section.section_id, "sections.jsonl", "question_mark_in_heading",
+                        section_id=section.section_id, raw=section.heading)
+            paragraphs = sorted((fragments[fragment_id] for fragment_id in section.fragment_ids
+                if fragment_id in fragments and fragments[fragment_id].dom_tag.lower() == "p"),
+                key=lambda item: (item.char_start, item.order))
+            for kind, fragment in (("section_first_paragraph", paragraphs[0]) if paragraphs else (None, None),
+                                   ("section_last_paragraph", paragraphs[-1]) if paragraphs else (None, None)):
+                if fragment:
+                    observe(kind, fragment.fragment_id, "fragments.jsonl", "document_section_order",
+                            section_id=section.section_id, fragment_id=fragment.fragment_id,
+                            start=fragment.char_start, end=fragment.char_end, zone=fragment.zone, raw=fragment.text)
+            sentences = [(fragment, start, end, raw) for fragment in paragraphs
+                         for start, end, raw in _sentence_spans(doc.text, fragment.char_start, fragment.char_end)]
+            for kind, sentence in (("section_first_sentence", sentences[0]) if sentences else (None, None),
+                                   ("section_last_sentence", sentences[-1]) if sentences else (None, None)):
+                if sentence:
+                    fragment, start, end, raw = sentence
+                    observe(kind, fragment.fragment_id, "fragments.jsonl", "canonical_sentence_boundary",
+                            section_id=section.section_id, fragment_id=fragment.fragment_id,
+                            start=start, end=end, zone=fragment.zone, raw=raw)
+            for fragment, start, end, raw in sentences:
+                if raw.endswith(("?", "？", "؟")):
+                    observe("question_sentence", fragment.fragment_id, "fragments.jsonl", "question_mark_in_sentence",
+                            section_id=section.section_id, fragment_id=fragment.fragment_id,
+                            start=start, end=end, zone=fragment.zone, raw=raw)
+        page_domain = tldextract.extract(urlsplit(page.url).hostname or "").top_domain_under_public_suffix
+        for link in page.links:
+            anchor = fragments.get(link.fragment_id)
+            if anchor and link.registered_domain and link.registered_domain != page_domain:
+                paragraph = next((item for item in doc.fragments if item.dom_tag.lower() == "p"
+                                  and item.char_start <= anchor.char_start and anchor.char_end <= item.char_end), anchor)
+                observe("external_link_sentence", link.link_id or link.href, "structure.jsonl:links+fragments.jsonl",
+                        "external_link_with_canonical_paragraph", section_id=link.section_id,
+                        fragment_id=paragraph.fragment_id, start=paragraph.char_start, end=paragraph.char_end,
+                        zone=paragraph.zone, raw=doc.text[paragraph.char_start:paragraph.char_end], href=link.href)
+        for fragment in doc.fragments:
+            if not fragment.is_atomic or not fragment.text.strip(): continue
+            tag = fragment.dom_tag.lower()
+            kind = {"dt": "definition_term", "dd": "definition_description", "summary": "details_summary",
+                    "blockquote": "quote", "q": "quote"}.get(tag)
+            if kind:
+                observe(kind, fragment.fragment_id, "fragments.jsonl", f"canonical_{tag}_fragment",
+                        section_id=fragment.section_id, fragment_id=fragment.fragment_id,
+                        start=fragment.char_start, end=fragment.char_end, zone=fragment.zone, raw=fragment.text)
+            if tag == "p" and len(fragment.text.strip()) <= 160:
+                observe("short_text_block", fragment.fragment_id, "fragments.jsonl", "canonical_paragraph_length",
+                        section_id=fragment.section_id, fragment_id=fragment.fragment_id,
+                        start=fragment.char_start, end=fragment.char_end, zone=fragment.zone, raw=fragment.text)
+            if tag in {"p", "h1", "h2", "h3", "h4", "h5", "h6"}:
+                for sentence in re.finditer(r"[^.!?؟。！？]+[.!?؟。！？]?", fragment.text):
+                    text = sentence.group().strip()
+                    if not text: continue
+                    start = fragment.char_start + sentence.start() + len(sentence.group()) - len(sentence.group().lstrip())
+                    if text.endswith("?"):
+                        sentence_id = f"{page.page_id}:sentence:{start}:{start+len(text)}"
+                        observe("question_sentence", sentence_id, "fragments.jsonl", "surface_question_boundary",
+                                section_id=fragment.section_id, fragment_id=fragment.fragment_id,
+                                start=start, end=start+len(text), zone=fragment.zone, raw=text, sentence_id=sentence_id)
+        for table in page.tables:
+            observe("table", table.table_id, "structure.jsonl:tables", "canonical_table_observation",
+                    section_id=table.section_id, fragment_ids=table.fragment_ids,
+                    row_count=table.row_count, column_count=table.column_count)
     return evidence
 
 
@@ -390,43 +483,137 @@ def _page_markdown_artifacts(structures, documents_by_id, languages_by_id):
         )
         artifacts[f"research/pages/{filename}"] = content
 
-        structured = [
-            "---",
-            f"page_id: {json.dumps(page.page_id, ensure_ascii=False)}",
-            f"url: {json.dumps(page.url, ensure_ascii=False)}",
-            f"language: {json.dumps(language.language_code, ensure_ascii=False)}",
-            "---",
-            "",
-        ]
-        if page.title:
-            structured.extend((f"# {page.title}", ""))
-        if page.meta_description:
-            structured.extend((f"Meta Description: {page.meta_description}", ""))
-        for section in sorted(document.sections, key=lambda item: (item.char_start, item.order or -1)):
-            if section.heading:
-                structured.extend(("#" * max(1, section.heading_level) + f" {section.heading}", ""))
-            fragments = sorted(
-                (fragment for fragment in document.fragments
-                 if fragment.section_id == section.section_id and fragment.is_atomic),
-                key=lambda fragment: (fragment.char_start, fragment.order),
-            )
-            for fragment in fragments:
-                if fragment.dom_tag.lower() in {"h1", "h2", "h3", "h4", "h5", "h6"}:
-                    continue
-                if not fragment.text.strip():
-                    continue
-                structured.append(f"<!-- section_id={section.section_id} fragment_id={fragment.fragment_id} -->")
-                structured.append(fragment.text.strip())
-                structured.append("")
+        provenance = [{"cluster_id": source.cluster_id, "query": source.query, "geo": source.geo,
+                       "language": source.language, "serp_rank": source.serp_rank, "serp_page": source.serp_page}
+                      for source in page.sources]
+        structured = ["---", f"page_id: {json.dumps(page.page_id, ensure_ascii=False)}",
+                      f"url: {json.dumps(page.url, ensure_ascii=False)}",
+                      f"final_url: {json.dumps(page.final_url, ensure_ascii=False)}",
+                      f"title: {json.dumps(page.title, ensure_ascii=False)}",
+                      f"meta_description: {json.dumps(page.meta_description, ensure_ascii=False)}",
+                      f"language: {json.dumps(language.language_code, ensure_ascii=False)}",
+                      f"serp_provenance: {json.dumps(provenance, ensure_ascii=False)}", "---", ""]
+        structured.extend(_render_structured_page(page, document))
         structured_filename = sha256(page.page_id.encode("utf-8")).hexdigest()[:16] + ".md"
         artifacts[f"research/structured_pages/{structured_filename}"] = "\n".join(structured).rstrip() + "\n"
     return artifacts
 
 
+def _render_structured_page(page, document):
+    fragments = {item.fragment_id: item for item in document.fragments}
+    list_item_fragments = {fragment_id for listing in page.lists for fragment_id in listing.fragment_ids}
+    table_fragments = {fragment_id for table in page.tables for fragment_id in table.fragment_ids}
+    blocks = []
+    for fragment in document.fragments:
+        tag = fragment.dom_tag.lower()
+        if tag in {"li", "td", "th"} or fragment.fragment_id in list_item_fragments | table_fragments:
+            continue
+        if tag in {"h1", "h2", "h3", "h4", "h5", "h6", "p", "pre", "blockquote", "dt", "dd", "figcaption", "address"} or tag == "#text" and not any(
+            parent.char_start <= fragment.char_start and fragment.char_end <= parent.char_end
+            for parent in document.fragments if parent.fragment_id != fragment.fragment_id
+            and parent.dom_tag.lower() in {"p", "pre", "blockquote", "dt", "dd", "figcaption", "h1", "h2", "h3", "h4", "h5", "h6"}
+        ):
+            blocks.append((fragment.char_start, "fragment", fragment))
+    for listing in page.lists:
+        if listing.parent_list_id is None:
+            positions = [fragments[item].char_start for item in listing.fragment_ids if item in fragments]
+            blocks.append((min(positions, default=10**12), "list", listing))
+    for table in page.tables:
+        positions = [fragments[item].char_start for item in table.fragment_ids if item in fragments]
+        blocks.append((min(positions, default=10**12), "table", table))
+    blocks.sort(key=lambda row: (row[0], getattr(row[2], "order", 0)))
+
+    def inline(fragment):
+        text = document.text[fragment.char_start:fragment.char_end]
+        descendants = {fragment.fragment_id}
+        pending = list(fragment.child_fragment_ids)
+        while pending:
+            child_id = pending.pop()
+            if child_id not in descendants:
+                descendants.add(child_id)
+                child = fragments.get(child_id)
+                if child:
+                    pending.extend(child.child_fragment_ids)
+        contained = [link for link in page.links if link.fragment_id in descendants and link.text and link.text in text]
+        for link in sorted(contained, key=lambda item: text.find(item.text), reverse=True):
+            target = link.resolved_url or link.href
+            if urlsplit(target).scheme.lower() in {"http", "https", "mailto", "tel"}:
+                replacement = f"[{link.text}]({target})"
+                position = text.find(link.text)
+                text = text[:position] + replacement + text[position + len(link.text):]
+        return text.strip()
+
+    def render_list(listing, depth=0):
+        output = []
+        children_by_item = {}
+        for child in page.lists:
+            if child.parent_list_id == listing.list_id and child.parent_item_id:
+                children_by_item.setdefault(child.parent_item_id, []).append(child)
+        for index, item in enumerate(sorted(listing.items, key=lambda item: item.order), start=listing.start or 1):
+            marker = f"{index}. " if listing.kind in {"ol", "ordered", "numbered"} else "- "
+            output.append("  " * depth + marker + item.text.strip())
+            for child in sorted(children_by_item.get(item.item_id, ()), key=lambda row: row.order):
+                output.extend(render_list(child, depth + 1))
+        return output
+
+    def render_table(table):
+        if table.caption:
+            prefix = [f"**{table.caption}**", ""]
+        else:
+            prefix = []
+        cells = [cell for row in table.rows for cell in row]
+        if any(cell.row_span > 1 or cell.column_span > 1 for cell in cells):
+            rows = ["<table>"]
+            for row in table.rows:
+                rows.append("  <tr>")
+                for cell in row:
+                    tag = "th" if cell.kind in {"header", "th"} else "td"
+                    attrs = f' rowspan="{cell.row_span}"' if cell.row_span > 1 else ""
+                    attrs += f' colspan="{cell.column_span}"' if cell.column_span > 1 else ""
+                    rows.append(f"    <{tag}{attrs}>{cell.text}</{tag}>")
+                rows.append("  </tr>")
+            rows.append("</table>")
+            return prefix + rows
+        matrix = [[cell.text.replace("|", "\\|").replace("\n", " ") for cell in row] for row in table.rows]
+        if not matrix:
+            return prefix
+        width = max(len(row) for row in matrix)
+        matrix = [row + [""] * (width-len(row)) for row in matrix]
+        return prefix + ["| " + " | ".join(matrix[0]) + " |", "| " + " | ".join("---" for _ in range(width)) + " |"] + ["| " + " | ".join(row) + " |" for row in matrix[1:]]
+
+    output = []
+    for _, kind, item in blocks:
+        if kind == "list":
+            rendered = render_list(item)
+            if rendered:
+                output.extend([f"<!-- section_id={item.section_id} list_id={item.list_id} zone=unknown -->", *rendered, ""])
+            continue
+        if kind == "table":
+            output.extend([f"<!-- section_id={item.section_id} table_id={item.table_id} zone=unknown -->", *render_table(item), ""])
+            continue
+        fragment = item
+        text = inline(fragment)
+        if not text:
+            continue
+        tag = fragment.dom_tag.lower()
+        if tag.startswith("h") and len(tag) == 2 and tag[1].isdigit():
+            text = "#" * int(tag[1]) + " " + text
+        elif tag in {"dt"}:
+            text = f"**{text}**"
+        elif tag in {"blockquote"}:
+            text = "\n".join("> " + line for line in text.splitlines())
+        elif tag == "pre":
+            fence = "`" * max(3, max((len(run) for run in re.findall(r"`+", text)), default=0) + 1)
+            text = f"{fence}text\n{text}\n{fence}"
+        output.extend([f"<!-- section_id={fragment.section_id} fragment_id={fragment.fragment_id} zone={fragment.zone} -->", text, ""])
+    return output
+
+
 def _top_by_language(items, limit, full_data_reference, sort_method, serialize):
     groups = {}
     for item in items:
-        groups.setdefault(item.language, []).append(item)
+        if item.corpus_id is None:
+            groups.setdefault(item.language, []).append(item)
     return {
         language: {
             "sort_method": sort_method,
@@ -454,7 +641,7 @@ def _keyphrase_artifacts(languages, documents, limit):
         "dedup_lim": 0.9,
         "dedup_func": "seqm",
         "window_size": 1,
-        "top_per_segment": limit,
+        "top_per_scope": limit,
         "lemmatize": False,
         "segment_unit": "existing_language_tokens",
         "score_direction": "lower_is_better",
@@ -497,20 +684,18 @@ def _keyphrase_artifacts(languages, documents, limit):
             )
             page_candidates = []
             unlinked_phrase_count = 0
+            sections_by_id = {section.section_id: section for section in document.sections}
             unlinked_phrases = []
             scoped_phrases = []
             for scope, section_id, selected_tokens in scopes:
-                segments = {}
-                for token in selected_tokens:
-                    segments.setdefault(
-                        (token.section_order, token.block_order, token.sentence_order), []
-                    ).append(token)
-                # Run YAKE once over the full scope. Sentence punctuation remains
-                # between tokenized segments to prevent synthetic cross-boundary phrases.
-                scope_text = ". ".join(
-                    " ".join(token.form for token in segment)
-                    for segment in segments.values()
-                )
+                if scope == "page":
+                    scope_text = document.text
+                elif scope == "section":
+                    section = sections_by_id.get(section_id)
+                    scope_text = document.text[section.char_start:section.char_end] if section else ""
+                else:
+                    main = sorted((fragment for fragment in document.fragments if fragment.is_atomic and fragment.zone == "main"), key=lambda item: (item.char_start, item.order))
+                    scope_text = "\n\n".join(document.text[item.char_start:item.char_end] for item in main)
                 scoped_phrases.extend(
                     (scope, section_id, " ".join(phrase.split()), float(score))
                     for phrase, score in extractor.extract_keywords(scope_text)
@@ -544,9 +729,11 @@ def _keyphrase_artifacts(languages, documents, limit):
                         "scope": scope,
                         "section_id": section_id if scope == "section" else None,
                         "phrase": phrase,
+                        "score": score,
+                        "method": "yake.KeywordExtractor",
+                        "parameters": parameters,
                         "reason": "no_exact_surface_occurrence",
                     })
-                    continue
                 identity = f"{page.page_id}:{scope}:{section_id or ''}:{phrase.casefold()}"
                 candidate_id = f"keyphrase:{sha256(identity.encode('utf-8')).hexdigest()[:20]}"
                 page_candidates.append({
@@ -558,6 +745,7 @@ def _keyphrase_artifacts(languages, documents, limit):
                     "phrase": phrase,
                     "score": score,
                     "score_direction": "lower_is_better",
+                    "status": "linked" if occurrences else "unlinked",
                     "method": "yake.KeywordExtractor",
                     "parameters": parameters,
                     "tokenizer_method": page.tokenizer_method,
@@ -604,6 +792,17 @@ def _top_terms_by_corpus(corpus: CorpusAnalysis, limit: int) -> list[dict[str, o
         results.append({
             "scope": definition.scope,
             "key": definition.key,
+            "corpus_id": getattr(definition, "corpus_id", None),
+            "cluster_id": getattr(definition, "cluster_id", None),
+            "geo": getattr(definition, "geo", None),
+            "query_language": getattr(definition, "query_language", None),
+            "document_language": getattr(definition, "document_language", None),
+            "content_scope": getattr(definition, "content_scope", definition.scope),
+            "query_ids": getattr(definition, "query_ids", ()),
+            "document_count": getattr(definition, "document_count", len(definition.page_ids)),
+            "registered_domain_count": getattr(definition, "registered_domain_count", 0),
+            "lemmatization_coverage": getattr(definition, "lemmatization_coverage", None),
+            "representation": definition.token_representation,
             "token_representation": definition.token_representation,
             "page_ids": definition.page_ids,
             "page_count": len(definition.page_ids),
@@ -617,6 +816,8 @@ def _top_terms_by_corpus(corpus: CorpusAnalysis, limit: int) -> list[dict[str, o
                     "term": item.term,
                     "frequency": item.frequency,
                     "document_frequency": item.document_frequency,
+                    "idf": getattr(item, "idf", None),
+                    "tf_idf": getattr(item, "tf_idf", ()),
                     "page_ids": item.page_ids,
                 }
                 for item in rows[:limit]
@@ -632,10 +833,39 @@ def _heading_count(headings) -> list[int]:
     return result
 
 
+def _research_operation_statuses(structures, languages, corpus, keyphrase_statuses, evidence, documents_by_id):
+    page_ids = tuple(page.page_id for page in structures)
+    failures = sum(page.fetch_status != "success" or page.ingest_error is not None or bool(page.extraction_errors) for page in structures)
+    tokens = sum(page.tokens is not None for page in languages)
+    evidence_statuses = {
+        name: {"status": "partial" if failures else "computed", "observation_count": len(rows),
+               "page_count": len({row.get("page_id") for row in rows}),
+               "full_data_reference": f"research/evidence/{name}.jsonl"}
+        for name, rows in evidence.items()
+    }
+    statuses = _status_counts(keyphrase_statuses)
+    yake = "unavailable" if not statuses else "partial" if any(
+        key in statuses for key in ("unavailable", "failed", "unsupported_language")
+    ) else "computed"
+    return {
+        "page_count": len(page_ids),
+        "operation_statuses": {
+            **dict(corpus.operation_statuses), "yake": yake,
+            "kwic": "unavailable" if not tokens else "partial" if tokens < len(languages) else "computed",
+            "structured_markdown": "partial" if len(documents_by_id) < len(page_ids) else "computed",
+            **{f"{name}_evidence": item["status"] for name, item in evidence_statuses.items()},
+        },
+        "evidence": evidence_statuses,
+        "yake_page_status_counts": statuses,
+        "coverage": {"tokenized_pages": tokens, "structured_markdown_pages": len(documents_by_id),
+                     "complete_structure_pages": len(page_ids) - failures},
+    }
+
+
 def _status_counts(rows: list[dict[str, object]]) -> dict[str, int]:
     counts: dict[str, int] = {}
     for row in rows:
-        status = str(row["analysis_status"])
+        status = str(row.get("analysis_status", row.get("status", "unavailable")))
         counts[status] = counts.get(status, 0) + 1
     return dict(sorted(counts.items()))
 

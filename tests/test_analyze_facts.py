@@ -1,5 +1,7 @@
 from dataclasses import replace
 
+import pytest
+
 from bref.analyze.document import build_document
 from bref.analyze.facts import analyze_facts
 from bref.analyze.ingest import IngestedPage
@@ -67,6 +69,44 @@ def test_does_not_merge_numbers_from_adjacent_independent_links():
     result = _analyze(page)[0]
 
     assert [candidate.text for candidate in result.candidates] == ["10", "20"]
+
+
+@pytest.mark.parametrize(("value", "expected_currency", "expected_number"), [
+    ("1500 KZT", "KZT", "1500"),
+    ("250 AED", "AED", "250"),
+    ("2 500 000 ₸", "KZT", "2500000"),
+    ("₹1500", "INR", "1500"),
+    ("١٬٢٣٤٫٥٦", None, "1234.56"),
+    ("1,5 млн рублей", "RUB", "1500000"),
+    ("1.5 million USD", "USD", "1500000"),
+    ("1 500 000 UZS", "UZS", "1500000"),
+    ("€1.299,50", "EUR", "1299.5"),
+])
+def test_analyze_facts_extracts_complete_localized_values(value, expected_currency, expected_number):
+    page = _page("localized-pipeline", f"<main><p>Price: {value}</p></main>")
+
+    candidate = next(
+        item for item in _analyze(page)[0].candidates
+        if item.kind in {"price", "numeric"}
+    )
+
+    assert candidate.text == value
+    assert candidate.currency == expected_currency
+    assert candidate.normalized_value == expected_number
+    assert candidate.document_char_start is not None
+    assert candidate.document_char_end - candidate.document_char_start == len(value)
+    assert candidate.context.endswith(value)
+
+
+def test_analyze_facts_preserves_ambiguous_three_digit_decimal_separator():
+    page = _page("ambiguous-grouping", "<main><p>Count 1,234</p></main>")
+
+    candidate = next(item for item in _analyze(page)[0].candidates if item.text == "1,234")
+
+    assert candidate.kind == "numeric"
+    assert candidate.normalized_value is None
+    assert candidate.normalization_status == "ambiguous"
+    assert candidate.ambiguous is True
 
 
 def test_recognizes_iso_currency_codes_and_arabic_indic_digits_without_guessing_codes():

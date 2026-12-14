@@ -213,12 +213,13 @@ def test_exports_ordered_page_structure_language_facts_and_corpus(tmp_path):
         "research/data_index.json": 1,
         "research/keyphrases.jsonl": 0,
         "research/keyphrase_status.jsonl": 2,
+        "research/analysis_status.json": 1,
         "research/page_index.json": 1,
         f"research/pages/{hashlib.sha256(b'page-one').hexdigest()[:16]}.md": 1,
         f"research/pages/{hashlib.sha256(b'page-two').hexdigest()[:16]}.md": 1,
         "research/evidence/commercial.jsonl": 2,
         "research/evidence/authorship.jsonl": 0,
-        "research/evidence/geo-aeo.jsonl": 0,
+        "research/evidence/geo-aeo.jsonl": 6,
         "research/evidence/international-seo.jsonl": 0,
         f"research/structured_pages/{hashlib.sha256(b'page-one').hexdigest()[:16]}.md": 1,
         f"research/structured_pages/{hashlib.sha256(b'page-two').hexdigest()[:16]}.md": 1,
@@ -314,6 +315,8 @@ def test_exports_full_keyness_rows_separately_from_corpus_summary(tmp_path):
     )
     corpus_row = json.loads((tmp_path / "analysis" / "corpus.json").read_text(encoding="utf-8"))
     assert row == {
+        "content_scope": "full_document",
+        "corpus_id": None,
         "direction": "page",
         "document_per_thousand": 0.0,
         "document_token_count": 0,

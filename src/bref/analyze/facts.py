@@ -64,11 +64,21 @@ class FactsPage:
 
 _MAX_CONTEXT_LENGTH = 240
 _MAX_CANDIDATE_TEXT_LENGTH = 240
-_UNSIGNED_NUMBER = r"\d(?:[\d, ]*\d)?(?:[.,]\d+)?"
+_NUMBER_CURRENCY_CODES = (
+    "AED|AFN|ALL|AMD|ANG|AOA|ARS|AUD|AWG|AZN|BAM|BBD|BDT|BGN|BHD|BIF|BMD|BND|BOB|BRL|BSD|BTN|BWP|BYN|BZD|CAD|CDF|CHF|CLP|CNY|COP|CRC|CUP|CVE|CZK|DJF|DKK|DOP|DZD|EGP|ERN|ETB|EUR|FJD|FKP|GBP|GEL|GHS|GIP|GMD|GNF|GTQ|GYD|HKD|HNL|HTG|HUF|IDR|ILS|INR|IQD|IRR|ISK|JMD|JOD|JPY|KES|KGS|KHR|KMF|KPW|KRW|KWD|KYD|KZT|LAK|LBP|LKR|LRD|LSL|LYD|MAD|MDL|MGA|MKD|MMK|MNT|MOP|MRU|MUR|MVR|MWK|MXN|MYR|MZN|NAD|NGN|NIO|NOK|NPR|NZD|OMR|PAB|PEN|PGK|PHP|PKR|PLN|QAR|RON|RSD|RUB|RWF|SAR|SBD|SCR|SDG|SEK|SGD|SHP|SLE|SLL|SOS|SRD|SSP|STN|SYP|SZL|THB|TJS|TMT|TND|TOP|TRY|TTD|TWD|TZS|UAH|UGX|USD|UYU|UZS|VES|VND|VUV|WST|XAF|XCD|XOF|XPF|YER|ZAR|ZMW|ZWL"
+)
+_CURRENCY_SYMBOLS = r"[$€£¥₽₸₹₩₺₫]|د\.إ|﷼"
+_GROUPED_NUMBER = r"(?:\d{1,3}(?:[ \u00a0\u202f\u066c]\d{3})+|\d{1,3}(?:[.,]\d{3})+|\d+)"
+_UNSIGNED_NUMBER = _GROUPED_NUMBER + r"(?:[.,\u066b]\d+)?"
 _NUMBER = r"[+-]?" + _UNSIGNED_NUMBER
+_MULTIPLIER = r"(?:тыс\.?|млн\.?|млрд\.?|thousand|million|billion)"
+_CURRENCY_WORDS = r"руб\.?|рублей|рубля|доллар(?:а|ов)?|евро|сум(?:а|ов)?|so['’]?m"
 _CURRENCY = (
-    r"(?:(?:[+-]\s*)?[$€£¥₽]\s*[+-]?" + _UNSIGNED_NUMBER
-    + r"|" + _NUMBER + r"\s*(?:USD|EUR|GBP|JPY|RUB|UZS|UZB|руб\.?|доллар(?:а|ов)?|евро|сум(?:а|ов)?|so['’]?m))"
+    r"(?:(?:[+-]\s*)?(?:" + _CURRENCY_SYMBOLS + r")\s*" + _NUMBER
+    + r"(?:\s*" + _MULTIPLIER + r")?"
+    + r"|" + _NUMBER + r"(?:\s*" + _MULTIPLIER + r")?\s*(?:" + _CURRENCY_SYMBOLS + r")"
+    + r"|" + _NUMBER + r"(?:\s*" + _MULTIPLIER + r")?\s*(?:"
+    + _NUMBER_CURRENCY_CODES + r"|" + _CURRENCY_WORDS + r"))"
 )
 _UNITS = (
     r"(?:kg|g|mg|lb|lbs|oz|km|cm|mm|m|mi|ft|in|°C|°F|℃|℉|мг|кг|г|см|мм|м|км|л|мл)"
@@ -79,10 +89,10 @@ _DURATION_UNITS = (
     r"месяц(?:а|ев)?|год(?:а|ов)?|лет)"
 )
 _RANGE_NUMBER = (
-    r"(?<!\w)(?P<currency_symbol>[$€£¥₽]\s*)?"
+    r"(?<!\w)(?P<currency_symbol>(?:" + _CURRENCY_SYMBOLS + r")\s*)?"
     r"(?P<range_start>" + _UNSIGNED_NUMBER + r")\s*(?:[-–—]|\bto\b|\bдо\b)\s*"
     r"(?P<range_end>" + _UNSIGNED_NUMBER + r")"
-    r"(?P<range_suffix>\s*(?:USD|EUR|GBP|JPY|RUB|UZS|UZB|%|％|" + _UNITS + r"|"
+    r"(?P<range_suffix>\s*(?:" + _NUMBER_CURRENCY_CODES + r"|" + _CURRENCY_WORDS + r"|%|％|" + _UNITS + r"|"
     + _DURATION_UNITS + r"))?(?!\w)"
 )
 _ENGLISH_MONTH = r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
@@ -101,7 +111,7 @@ _PATTERNS = (
     ("duration", re.compile(r"(?<!\w)" + _NUMBER + r"\s*" + _DURATION_UNITS + r"(?!\w)", re.IGNORECASE)),
     ("quantity", re.compile(r"(?<!\w)" + _NUMBER + r"\s*" + _UNITS + r"(?!\w)", re.IGNORECASE)),
     ("quote", re.compile(r"“[^”\n]+”|«[^»\n]+»|\"[^\"\n]+\"|‘[^’\n]+’|(?<!\w)'[^'\n]+'")),
-    ("numeric", re.compile(r"(?<![\w/])[+-]?\d+(?:[.,/]\d+)*(?![\w/])")),
+    ("numeric", re.compile(r"(?<![\w/])" + _NUMBER + r"(?:/\d+)*(?![\w/])")),
 )
 
 
@@ -314,6 +324,14 @@ def _normalized_fact_value(
     if number_match is None:
         return None, None, None, "unparsed", False
     normalized_value, number_ambiguous = _normalize_number(number_match.group())
+    multiplier = re.search(r"\s*(тыс\.?|млн\.?|млрд\.?|thousand|million|billion)(?=$|[\s])", raw_value[number_match.end():], re.IGNORECASE)
+    if normalized_value is not None and multiplier is not None:
+        scale = {
+            "тыс": 1000, "тыс.": 1000, "thousand": 1000,
+            "млн": 1000000, "млн.": 1000000, "million": 1000000,
+            "млрд": 1000000000, "млрд.": 1000000000, "billion": 1000000000,
+        }[multiplier.group(1).casefold()]
+        normalized_value = format(Decimal(normalized_value) * scale, "f").rstrip("0").rstrip(".")
 
     currency = _currency_code(raw_value) or _currency_symbol(raw_value)
     currency_ambiguous = currency is None and ("$" in raw_value or "¥" in raw_value)

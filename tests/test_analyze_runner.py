@@ -77,7 +77,7 @@ def test_runs_local_analysis_pipeline_and_exports_all_available_evidence(tmp_pat
     ]
     assert any(item["raw_value"] == "20" and item["kind"] == "numeric" for item in commercial)
     assert any(item["raw_value"] == "A. Writer" for item in authorship)
-    assert any("FAQPage" in item["types"] for item in geo_aeo)
+    assert any("FAQPage" in item.get("types", ()) for item in geo_aeo)
     assert pages[0]["language_status"] == "declared"
     assert language["query_matches"][0]["occurrence_count"] == 1
     assert dict(corpus["operation_statuses"])["lexical_statistics"] == "computed"

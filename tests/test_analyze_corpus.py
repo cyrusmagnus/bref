@@ -97,6 +97,64 @@ def test_aggregates_observed_coverage_formats_and_exact_candidate_recurrence():
     assert metrics.table_count == 0
 
 
+def test_composite_corpora_isolate_cluster_geo_language_scope_and_deduplicate_sources():
+    structures, languages, facts = _records()
+    source_uz = replace(SOURCE, cluster_id="restaurant_automation", geo="uz", language="ru")
+    first = replace(
+        languages[0], url="https://shop.example.com", sources=(source_uz, replace(source_uz, serp_rank=2)), language_code="ru",
+        tokens=(TokenOccurrence(None, 0, "robot", "robot", 0, 5, zone="main"),),
+    )
+    dental = replace(
+        languages[1], sources=(replace(source_uz, cluster_id="dentistry"),), language_code="ru",
+        tokens=(TokenOccurrence(None, 0, "implant", "implant", 0, 7, zone="main"),),
+    )
+
+    result = analyze_corpus(structures, (first, dental, languages[2]), facts)
+
+    corpus = next(
+        item for item in result.corpus_definitions
+        if item.scope == "composite" and item.cluster_id == "restaurant_automation"
+        and item.content_scope == "main" and item.token_representation == "surface"
+    )
+    assert corpus.document_language == "ru"
+    assert corpus.query_language == "ru"
+    assert corpus.geo == "uz"
+    assert corpus.document_count == 1
+    assert corpus.query_ids == (source_uz.query,)
+    terms = [
+        item for item in result.scoped_term_statistics
+        if item.corpus_id == corpus.corpus_id
+    ]
+    assert [(item.term, item.frequency, item.document_frequency) for item in terms] == [("robot", 1, 1)]
+    assert corpus.registered_domain_count == 1
+
+
+def test_composite_query_scores_ignore_pages_from_another_cluster():
+    structures, languages, facts = _records()
+    source = replace(SOURCE, cluster_id="hotel", query="robot", geo="uz", language="ru")
+    first = replace(languages[0], language_code="ru", sources=(source,),
+                    tokens=(TokenOccurrence(None, 0, "robot", "robot", 0, 5, zone="main"),),
+                    token_query_matches=(TokenQueryMatch(source, 0, 0, (), query_terms=("robot",)),))
+    second = replace(languages[1], language_code="ru", sources=(source,),
+                     tokens=(TokenOccurrence(None, 0, "robot", "robot", 0, 5, zone="main"),
+                             TokenOccurrence(None, 1, "rooms", "room", 6, 11, zone="main")))
+    other_source = replace(source, cluster_id="dentistry")
+    unrelated = replace(languages[2], page_id="unrelated", language_code="ru", fetch_status="success",
+                        ingest_error=None, sources=(other_source,),
+                        tokens=tuple(TokenOccurrence(None, index, "robot", "robot", index * 6, index * 6 + 5, zone="main")
+                                     for index in range(100)))
+
+    baseline = analyze_corpus(structures, (first, second, languages[2]), facts)
+    structures_with_unrelated = (*structures[:2], replace(structures[2], page_id="unrelated", url=unrelated.url))
+    facts_with_unrelated = (*facts[:2], replace(facts[2], page_id="unrelated", url=unrelated.url))
+    with_unrelated = analyze_corpus(structures_with_unrelated, (first, second, unrelated), facts_with_unrelated)
+    baseline_row = next(item for item in baseline.query_relevance if item.corpus_id and item.page_id == first.page_id)
+    unrelated_row = next(item for item in with_unrelated.query_relevance if item.corpus_id == baseline_row.corpus_id and item.page_id == first.page_id)
+
+    assert unrelated_row == baseline_row
+    assert all(item.corpus_id != baseline_row.corpus_id for item in with_unrelated.keyness if item.page_id == "unrelated")
+
+
 def test_scores_section_relevance_with_documented_bm25_method():
     structures, languages, facts = _records()
     relevance_page = replace(
@@ -263,12 +321,40 @@ def test_cooccurrence_scopes_distinguish_sentence_and_block_windows():
     }
     block_pair = next(
         item for item in result.cooccurrences
-        if item.scope == "block" and (item.left_term, item.right_term) == ("hotel", "room")
+        if item.method == "paragraph" and (item.left_term, item.right_term) == ("hotel", "room")
     )
     assert ("hotel", "room") not in sentence_pairs
     assert block_pair.frequency == 1
     assert block_pair.page_counts == (("page-one", 1),)
     assert block_pair.section_ids == ("s1",)
+    assert block_pair.boundary_scope == "paragraph"
+
+
+def test_sentence_cooccurrence_is_unwindowed_but_token_window_is_bounded_and_pairs_canonical():
+    structures, languages, facts = _records()
+    terms = ["restaurant", *(f"filler{i}" for i in range(12)), "automation"]
+    tokens = tuple(
+        TokenOccurrence(None, index, term, term, index * 10, index * 10 + len(term), sentence_order=0, block_order=0, zone="main")
+        for index, term in enumerate(terms)
+    )
+    page = replace(languages[0], tokens=tokens)
+
+    result = analyze_corpus(structures[:1], (page,), facts[:1])
+
+    sentence_pair = next(
+        item for item in result.cooccurrences
+        if item.method == "sentence" and {item.left_term, item.right_term} == {"automation", "restaurant"}
+    )
+    assert sentence_pair.frequency == 1
+    assert sentence_pair.directional is False
+    assert sentence_pair.corpus_id is not None
+    assert not any(
+        item.method == "token_window" and item.window_size == 10
+        and {item.left_term, item.right_term} == {"automation", "restaurant"}
+        for item in result.cooccurrences
+    )
+    assert sentence_pair.left_term == "automation"
+    assert sentence_pair.right_term == "restaurant"
 
 
 def test_marks_aggregates_partial_when_page_extraction_errors_exist():

@@ -1,14 +1,19 @@
 """Aggregate source-linked, dependency-free corpus observations."""
 
+import json
 import math
+import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
+from hashlib import sha256
 from itertools import pairwise
 from urllib.parse import urlsplit
 
+import tldextract
+
 from bref.analyze.facts import FactsPage
-from bref.analyze.language import LanguagePage, TokenOccurrence
+from bref.analyze.language import LanguagePage, TokenOccurrence, _tokenize
 from bref.analyze.structure import StructurePage
 from bref.fetch.input import SerpSource
 
@@ -52,6 +57,8 @@ class TermStatistics:
     page_frequencies: tuple[tuple[str, int], ...]
     tf_idf: tuple[tuple[str, float], ...]
     representation: str = "lemma_or_surface_fallback"
+    corpus_id: str | None = None
+    content_scope: str = "full_document"
 
 
 @dataclass(frozen=True)
@@ -63,6 +70,8 @@ class NgramStatistics:
     document_frequency: int
     page_ids: tuple[str, ...]
     representation: str = "surface"
+    corpus_id: str | None = None
+    content_scope: str = "full_document"
 
 
 @dataclass(frozen=True)
@@ -78,6 +87,8 @@ class QueryRelevance:
     bm25_parameters: tuple[tuple[str, float], ...] = (("k1", 1.5), ("b", 0.75))
     match_scope: str = "serp_provenance"
     representation: str = "lemma_or_surface_fallback"
+    corpus_id: str | None = None
+    content_scope: str = "full_document"
 
 
 @dataclass(frozen=True)
@@ -104,6 +115,14 @@ class Cooccurrence:
     section_ids: tuple[str, ...]
     method: str = "ordered_token_window"
     representation: str = "lemma_or_surface_fallback"
+    corpus_id: str | None = None
+    content_scope: str = "full_document"
+    directional: bool = False
+    unit_of_analysis: str = "pair_occurrence"
+    unit_frequency: int = 0
+    domain_frequency: int = 0
+    context_refs: tuple[tuple[str, str | None, str | None], ...] = ()
+    boundary_scope: str = "document"
 
 
 @dataclass(frozen=True)
@@ -121,6 +140,8 @@ class Collocation:
     scope: str = "adjacent_within_sentence_and_block"
     occurrences: tuple[CollocationOccurrence, ...] = ()
     representation: str = "lemma_or_surface_fallback"
+    corpus_id: str | None = None
+    content_scope: str = "full_document"
 
 
 @dataclass(frozen=True)
@@ -138,6 +159,8 @@ class Keyness:
     reference_per_thousand: float = 0.0
     reference_corpus_id: str = "document_vs_remaining_language_corpus"
     representation: str = "lemma_or_surface_fallback"
+    corpus_id: str | None = None
+    content_scope: str = "full_document"
 
 
 @dataclass(frozen=True)
@@ -162,6 +185,9 @@ class SectionRelevance:
     query_term_count: int
     bm25_score: float
     score_method: str = "section_bm25(k1=1.5,b=0.75,language_corpus_idf)"
+    corpus_id: str | None = None
+    representation: str = "lemma_or_surface_fallback"
+    content_scope: str = "full_document"
 
 
 @dataclass(frozen=True)
@@ -171,6 +197,17 @@ class CorpusDefinition:
     token_representation: str
     page_ids: tuple[str, ...]
     token_count: int
+    corpus_id: str | None = None
+    cluster_id: str | None = None
+    geo: str | None = None
+    query_language: str | None = None
+    document_language: str | None = None
+    content_scope: str = "all_extracted_content"
+    query_ids: tuple[str, ...] = ()
+    document_count: int = 0
+    registered_domain_count: int = 0
+    lemmatization_coverage: float | None = None
+    parameters: tuple[tuple[str, object], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -182,6 +219,9 @@ class ScopedTermStatistics:
     frequency: int
     document_frequency: int
     page_ids: tuple[str, ...]
+    corpus_id: str | None = None
+    idf: float | None = None
+    tf_idf: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -257,6 +297,7 @@ def analyze_corpus(
     query_coverage = _query_coverage(languages)
     candidate_recurrence = _candidate_recurrence(facts, fact_available)
     lexical = _lexical_aggregates(languages)
+    composite_lexical = _composite_lexical_metrics(languages)
     corpus_definitions, scoped_term_statistics = _scoped_corpora(languages)
     descriptive_metrics = _descriptive_metrics(structures, languages, facts)
     section_relevance = _section_relevance(languages)
@@ -302,11 +343,11 @@ def analyze_corpus(
         query_coverage=query_coverage,
         candidate_recurrence=candidate_recurrence,
         operation_statuses=statuses,
-        term_statistics=lexical[0],
-        ngram_statistics=lexical[1],
-        query_relevance=lexical[2],
-        collocations=lexical[3],
-        keyness=lexical[4],
+        term_statistics=lexical[0] + composite_lexical[0],
+        ngram_statistics=lexical[1] + composite_lexical[1],
+        query_relevance=lexical[2] + composite_lexical[2],
+        collocations=lexical[3] + composite_lexical[3],
+        keyness=lexical[4] + composite_lexical[4],
         content_overlaps=lexical[5],
         corpus_definitions=corpus_definitions,
         scoped_term_statistics=scoped_term_statistics,
@@ -317,125 +358,158 @@ def analyze_corpus(
 
 
 def _section_relevance(languages: Sequence[LanguagePage]):
-    sections_by_page = {}
-    document_frequency: dict[str, Counter[str]] = {}
-    section_lengths: Counter[str] = Counter()
-    section_counts: Counter[str] = Counter()
+    pages_by_group = {}
     for page in languages:
-        if page.tokens is None:
+        if page.tokens is None or page.fetch_status != "success" or page.ingest_error is not None:
             continue
-        grouped: dict[int | None, list[TokenOccurrence]] = {}
-        for token in page.tokens:
-            grouped.setdefault(token.section_order, []).append(token)
-        language = page.language_code or "undetermined"
-        page_sections = []
-        for heading_order, tokens in grouped.items():
-            terms = Counter((token.lemma or token.form).casefold() for token in tokens)
-            page_sections.append((heading_order, tokens[0].section_id, terms, len(tokens)))
-            section_counts[language] += 1
-            section_lengths[language] += len(tokens)
-            document_frequency.setdefault(language, Counter()).update(terms.keys())
-        sections_by_page[page.page_id] = (language, page_sections)
+        for source in page.sources:
+            group = (source.cluster_id, source.geo, source.language, page.language_code or "undetermined")
+            pages_by_group.setdefault(group, {})[page.page_id] = page
 
     results = []
-    for page in languages:
-        scoped = sections_by_page.get(page.page_id)
-        if scoped is None:
-            continue
-        language, sections = scoped
-        total_sections = section_counts[language]
-        average_length = section_lengths[language] / total_sections if total_sections else 0
-        seen_sources = set()
-        for match in page.token_query_matches or ():
-            source = match.source
-            source_key = (source.cluster_id, source.query, source.geo, source.language)
-            if source_key in seen_sources:
-                continue
-            seen_sources.add(source_key)
-            query_terms = tuple(dict.fromkeys(term.casefold() for term in match.query_terms))
-            if not query_terms:
-                continue
-            frequencies = Counter(term.casefold() for term in match.query_terms)
-            for heading_order, section_id, terms, length in sections:
-                score = 0.0
-                for term, query_frequency in frequencies.items():
-                    tf = terms[term]
-                    df = document_frequency[language][term]
-                    idf = math.log(1 + (total_sections - df + 0.5) / (df + 0.5))
-                    denominator = tf + 1.5 * (1 - 0.75 + 0.75 * length / average_length)
-                    if tf and denominator and average_length:
-                        score += idf * tf * 2.5 / denominator * query_frequency
-                results.append(SectionRelevance(
-                    page.page_id,
-                    section_id,
-                    heading_order,
-                    source.cluster_id,
-                    source.query,
-                    source.geo,
-                    source.language,
-                    query_terms,
-                    sum(terms[term] for term in frequencies),
-                    score,
-                ))
+    for (cluster_id, geo, query_language, document_language), members in sorted(pages_by_group.items()):
+        for content_scope in ("main", "full_document"):
+            for representation in ("surface", "lemma"):
+                sections_by_page = {}
+                document_frequency = Counter()
+                section_lengths = []
+                for page in members.values():
+                    selected = [token for token in page.tokens or ()
+                                if content_scope == "full_document" or token.zone == "main"]
+                    grouped = {}
+                    for token in selected:
+                        term = token.form.casefold() if representation == "surface" else token.lemma.casefold() if token.lemma else None
+                        if term:
+                            grouped.setdefault(token.section_order, []).append((token, term))
+                    sections = []
+                    for heading_order, entries in grouped.items():
+                        terms = Counter(term for _, term in entries)
+                        sections.append((heading_order, entries[0][0].section_id, terms, len(entries)))
+                        document_frequency.update(terms.keys())
+                        section_lengths.append(len(entries))
+                    sections_by_page[page.page_id] = sections
+                total_sections = len(section_lengths)
+                average_length = sum(section_lengths) / total_sections if total_sections else 0
+                corpus_id = _composite_corpus_id(cluster_id, geo, query_language, document_language, content_scope, representation)
+                for page in members.values():
+                    scoped_matches = {
+                        (match.source.cluster_id, match.source.geo, match.source.language, match.source.query): match
+                        for match in page.token_query_matches or ()
+                        if (match.source.cluster_id, match.source.geo, match.source.language) == (cluster_id, geo, query_language)
+                    }
+                    for match in scoped_matches.values():
+                        if representation == "lemma":
+                            query_terms = tuple(dict.fromkeys(term.casefold() for term in match.query_terms))
+                        else:
+                            query_terms = tuple(dict.fromkeys(re.findall(r"[\w]+", match.source.query.casefold(), flags=re.UNICODE)))
+                        if not query_terms:
+                            continue
+                        frequencies = Counter(query_terms)
+                        for heading_order, section_id, terms, length in sections_by_page.get(page.page_id, ()):
+                            score = 0.0
+                            for term, qtf in frequencies.items():
+                                tf = terms[term]
+                                df = document_frequency[term]
+                                idf = math.log(1 + (total_sections - df + 0.5) / (df + 0.5))
+                                denominator = tf + 1.5 * (1 - 0.75 + 0.75 * length / average_length)
+                                if tf and denominator and average_length:
+                                    score += idf * tf * 2.5 / denominator * qtf
+                            results.append(SectionRelevance(
+                                page.page_id, section_id, heading_order, cluster_id, match.source.query, geo,
+                                query_language, query_terms, sum(terms[term] for term in frequencies), score,
+                                score_method="section_bm25(k1=1.5,b=0.75,composite_corpus_idf)",
+                                corpus_id=corpus_id, representation=representation, content_scope=content_scope,
+                            ))
     return tuple(results)
 
 
-def _cooccurrences(languages: Sequence[LanguagePage]):
-    frequencies: Counter[tuple[str, str, int, str, str]] = Counter()
-    page_counts: dict[tuple[str, str, int, str, str], Counter[str]] = {}
-    section_ids: dict[tuple[str, str, int, str, str], set[str]] = {}
+def _cooccurrences(languages: Sequence[LanguagePage], *, directional: bool = False, token_windows=(1, 2, 5, 10)):
+    records = {}
     for page in languages:
-        if page.tokens is None:
+        if page.tokens is None or page.fetch_status != "success" or page.ingest_error is not None:
             continue
         language = page.language_code or "undetermined"
-        units: dict[tuple[str, int | None, int | None, int | None], list[TokenOccurrence]] = {}
-        for token in page.tokens:
-            for scope, section_order, block_order, sentence_order in (
-                ("sentence", token.section_order, token.block_order, token.sentence_order),
-                ("paragraph", token.section_order, token.block_order, None),
-                ("section", token.section_order, None, None),
-                ("document", None, None, None),
-            ):
-                units.setdefault((scope, section_order, block_order, sentence_order), []).append(token)
-        for (scope, _, _, _), tokens in units.items():
-            tokens.sort(key=lambda token: token.order)
-            terms = [(token.lemma or token.form).casefold() for token in tokens]
-            if scope == "sentence" or scope == "paragraph":
-                for left_index, left in enumerate(terms):
-                    for window in (1, 2, 5, 10):
-                        for right_index in range(left_index + 1, min(len(terms), left_index + window + 1)):
-                            right = terms[right_index]
-                            key = (language, "block" if scope == "paragraph" else scope, window, left, right)
-                            frequencies[key] += 1
-                            page_counts.setdefault(key, Counter())[page.page_id] += 1
-                            for token in (tokens[left_index], tokens[right_index]):
-                                if token.section_id is not None:
-                                    section_ids.setdefault(key, set()).add(token.section_id)
-            else:
-                unique = tuple(dict.fromkeys(terms))
-                for left_index, left in enumerate(unique):
-                    for right in unique[left_index + 1:]:
-                        key = (language, scope, 0, left, right)
-                        frequencies[key] += 1
-                        page_counts.setdefault(key, Counter())[page.page_id] += 1
-                        for token in tokens:
-                            if token.section_id is not None:
-                                section_ids.setdefault(key, set()).add(token.section_id)
-    results = []
-    for key in sorted(frequencies):
-        language, scope, window, left, right = key
-        pages = page_counts[key]
-        results.append(Cooccurrence(
-            language,
-            scope,
-            window,
-            left,
-            right,
-            frequencies[key],
-            tuple(sorted(pages.items())),
-            tuple(sorted(section_ids.get(key, ()))),
-        ))
-    return tuple(results)
+        source_groups = {(source.cluster_id, source.geo, source.language) for source in page.sources}
+        for cluster_id, geo, query_language in source_groups:
+            for content_scope in ("main", "full_document"):
+                selected = [
+                    token for token in page.tokens
+                    if content_scope == "full_document" or token.zone == "main"
+                ]
+                for representation in ("surface", "lemma"):
+                    represented = [
+                        (token, (token.form if representation == "surface" else token.lemma).casefold())
+                        for token in selected
+                        if (representation == "surface" or token.lemma is not None)
+                        and any(character.isalnum() for character in (token.form if representation == "surface" else token.lemma or ""))
+                    ]
+                    corpus_id = _composite_corpus_id(
+                        cluster_id, geo, query_language, language, content_scope, representation
+                    )
+                    grouped = {}
+                    for token, term in represented:
+                        grouped.setdefault(("sentence", token.section_order, token.block_order, token.sentence_order), []).append((token, term))
+                        grouped.setdefault(("paragraph", token.section_order, token.block_order, None), []).append((token, term))
+                        grouped.setdefault(("section", token.section_order, None, None), []).append((token, term))
+                        grouped.setdefault(("document", None, None, None), []).append((token, term))
+                    for (scope, _, _, _), entries in grouped.items():
+                        entries.sort(key=lambda entry: entry[0].order)
+                        method_windows = [("sentence", 0, "sentence") if scope == "sentence" else ("paragraph", 0, "paragraph") if scope == "paragraph" else (scope, 0, scope)]
+                        if scope in {"sentence", "paragraph"}:
+                            method_windows.extend([
+                                ("adjacent", 1, scope),
+                                *(("token_window", window, scope) for window in token_windows),
+                            ])
+                        for method, window, unit in method_windows:
+                            pair_indices = []
+                            if method in {"adjacent", "token_window"}:
+                                max_distance = window
+                                pair_indices = [
+                                    (left_index, right_index)
+                                    for left_index in range(len(entries))
+                                    for right_index in range(left_index + 1, min(len(entries), left_index + max_distance + 1))
+                                ]
+                            else:
+                                pair_indices = [
+                                    (left_index, right_index)
+                                    for left_index in range(len(entries))
+                                    for right_index in range(left_index + 1, len(entries))
+                                ]
+                            for left_index, right_index in pair_indices:
+                                left_token, left = entries[left_index]
+                                right_token, right = entries[right_index]
+                                if left == right:
+                                    continue
+                                if not directional and right < left:
+                                    left, right = right, left
+                                    left_token, right_token = right_token, left_token
+                                key = (corpus_id, language, content_scope, representation, method, window, directional, unit, left, right)
+                                row = records.setdefault(key, {"frequency": 0, "pages": Counter(), "sections": set(), "domains": set(), "contexts": set(), "units": set()})
+                                row["frequency"] += 1
+                                row["pages"][page.page_id] += 1
+                                row["units"].add((page.page_id, scope, left_token.section_id, left_token.block_order, left_token.sentence_order))
+                                row["contexts"].add((page.page_id, left_token.section_id, left_token.fragment_id))
+                                for token in (left_token, right_token):
+                                    if token.section_id:
+                                        row["sections"].add(token.section_id)
+                                host = urlsplit(page.final_url or page.url).hostname
+                                if host:
+                                    domain = tldextract.extract(host).top_domain_under_public_suffix
+                                    if domain:
+                                        row["domains"].add(domain)
+    return tuple(
+        Cooccurrence(
+            language=key[1], scope=key[4],
+            window_size=key[5], left_term=key[8], right_term=key[9], frequency=value["frequency"],
+            page_counts=tuple(sorted(value["pages"].items())), section_ids=tuple(sorted(value["sections"])),
+            method=key[4], representation=key[3], corpus_id=key[0], content_scope=key[2],
+            directional=key[6], unit_of_analysis="pair_occurrence", unit_frequency=len(value["units"]),
+            domain_frequency=len(value["domains"]),
+            context_refs=tuple(sorted(value["contexts"], key=lambda item: (item[0], item[1] or "", item[2] or ""))),
+            boundary_scope=key[7],
+        )
+        for key, value in sorted(records.items())
+    )
 
 
 def _descriptive_metrics(structures, languages, facts):
@@ -535,7 +609,113 @@ def _scoped_corpora(languages: Sequence[LanguagePage]):
         )
         for (scope, key, representation, term), frequency in sorted(frequencies.items())
     )
-    return definitions, statistics
+    composite_definitions, composite_statistics = _composite_scoped_corpora(languages, page_order)
+    return definitions + composite_definitions, statistics + composite_statistics
+
+
+def _composite_scoped_corpora(languages, page_order):
+    groups = {}
+    for page in languages:
+        if page.tokens is None or page.fetch_status != "success" or page.ingest_error is not None:
+            continue
+        query_groups = {
+            (source.cluster_id, source.geo, source.language): set()
+            for source in page.sources
+        }
+        for source in page.sources:
+            query_groups[(source.cluster_id, source.geo, source.language)].add(source.query)
+        for (cluster_id, geo, query_language), query_ids in query_groups.items():
+            for content_scope in ("main", "full_document"):
+                selected = tuple(
+                    token for token in page.tokens
+                    if content_scope == "full_document" or token.zone == "main"
+                )
+                for representation in ("surface", "lemma"):
+                    values = tuple(
+                        token.form.casefold() if representation == "surface"
+                        else token.lemma.casefold()
+                        for token in selected
+                        if representation == "surface" or token.lemma is not None
+                    )
+                    identity = {
+                        "cluster_id": cluster_id,
+                        "geo": geo,
+                        "query_language": query_language,
+                        "document_language": page.language_code,
+                        "content_scope": content_scope,
+                        "representation": representation,
+                    }
+                    corpus_id = _composite_corpus_id(
+                        cluster_id, geo, query_language, page.language_code, content_scope, representation
+                    )
+                    key = (corpus_id, identity["cluster_id"], identity["geo"], identity["query_language"], identity["document_language"], content_scope, representation)
+                    entry = groups.setdefault(key, {"pages": {}, "queries": set()})
+                    entry["pages"][page.page_id] = Counter(values)
+                    entry["queries"].update(query_ids)
+
+    definitions = []
+    statistics = []
+    for key, entry in sorted(groups.items()):
+        corpus_id, cluster_id, geo, query_language, document_language, content_scope, representation = key
+        pages = entry["pages"]
+        page_ids = tuple(sorted(pages, key=page_order.__getitem__))
+        terms = Counter()
+        term_pages = {}
+        domains = set()
+        lemmas, possible = 0, 0
+        for page_id, frequencies in pages.items():
+            terms.update(frequencies)
+            for term in frequencies:
+                term_pages.setdefault(term, []).append(page_id)
+        page_by_id = {page.page_id: page for page in languages}
+        member_pages = [page_by_id[page_id] for page_id in page_ids]
+        for page in member_pages:
+            host = urlsplit(page.final_url or page.url).hostname
+            if host:
+                extracted = tldextract.extract(host)
+                domain = extracted.top_domain_under_public_suffix
+                if domain:
+                    domains.add(domain)
+            tokens = [token for token in page.tokens or () if content_scope == "full_document" or token.zone == "main"]
+            possible += len(tokens)
+            lemmas += sum(token.lemma is not None for token in tokens)
+        token_count = sum(terms.values())
+        definitions.append(CorpusDefinition(
+            scope="composite", key=corpus_id, token_representation=representation,
+            page_ids=page_ids, token_count=token_count, corpus_id=corpus_id,
+            cluster_id=cluster_id, geo=geo, query_language=query_language,
+            document_language=document_language, content_scope=content_scope,
+            query_ids=tuple(sorted(entry["queries"])), document_count=len(page_ids),
+            registered_domain_count=len(domains),
+            lemmatization_coverage=lemmas / possible if possible else None,
+            parameters=(("idf", "smooth_log((N+1)/(df+1))+1"), ("representation", representation)),
+        ))
+        lengths = {page_id: sum(counter.values()) for page_id, counter in pages.items()}
+        document_count = len(page_ids)
+        for term, frequency in sorted(terms.items()):
+            df = len(term_pages[term])
+            idf = math.log((document_count + 1) / (df + 1)) + 1
+            statistics.append(ScopedTermStatistics(
+                scope="composite", key=corpus_id, token_representation=representation,
+                term=term, frequency=frequency, document_frequency=df,
+                page_ids=tuple(sorted(term_pages[term], key=page_order.__getitem__)),
+                corpus_id=corpus_id, idf=idf,
+                tf_idf=tuple(
+                    (page_id, pages[page_id][term] / lengths[page_id] * idf)
+                    for page_id in page_ids if lengths[page_id] and pages[page_id][term]
+                ),
+            ))
+    return tuple(definitions), tuple(statistics)
+
+
+def _composite_corpus_id(cluster_id, geo, query_language, document_language, content_scope, representation):
+    identity = {
+        "cluster_id": cluster_id, "geo": geo, "query_language": query_language,
+        "document_language": document_language, "content_scope": content_scope,
+        "representation": representation,
+    }
+    canonical = json.dumps(identity, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return "corpus:" + sha256(canonical.encode("utf-8")).hexdigest()[:20]
 
 
 def _validate_pages(
@@ -866,6 +1046,144 @@ def _lexical_aggregates(languages: Sequence[LanguagePage]):
     )
 
 
+def _composite_lexical_metrics(languages):
+    groups = {}
+    for page in languages:
+        if page.tokens is None or page.fetch_status != "success" or page.ingest_error is not None:
+            continue
+        for source in page.sources:
+            key = (source.cluster_id, source.geo, source.language, page.language_code or "undetermined")
+            groups.setdefault(key, {})[page.page_id] = page
+    terms_out, ngrams_out, query_out, keyness_out = [], [], [], []
+    ngram_counts, ngram_pages = Counter(), {}
+    pair_records, left_marginals, right_marginals, pair_totals = {}, Counter(), Counter(), Counter()
+    for (cluster_id, geo, query_language, doc_language), members in sorted(groups.items()):
+        for content_scope in ("main", "full_document"):
+            for representation in ("surface", "lemma"):
+                corpus_id = _composite_corpus_id(cluster_id, geo, query_language, doc_language, content_scope, representation)
+                documents = {}
+                collection = Counter()
+                document_frequency = Counter()
+                for page in members.values():
+                    tokens = [token for token in page.tokens or () if content_scope == "full_document" or token.zone == "main"]
+                    values = [(token, token.form.casefold() if representation == "surface" else token.lemma.casefold() if token.lemma else None) for token in tokens]
+                    terms = Counter(term for _, term in values if term is not None)
+                    documents[page.page_id] = (page, tokens, values, terms, sum(terms.values()))
+                    collection.update(terms)
+                    document_frequency.update(terms.keys())
+                document_count = len(documents)
+                for term, frequency in sorted(collection.items()):
+                    df = document_frequency[term]
+                    idf = math.log((document_count + 1) / (df + 1)) + 1
+                    terms_out.append(TermStatistics(
+                        doc_language, term, frequency, df, idf,
+                        tuple((page_id, doc[3][term]) for page_id, doc in documents.items() if doc[3][term]),
+                        tuple((page_id, doc[3][term] / doc[4] * idf) for page_id, doc in documents.items() if doc[4] and doc[3][term]),
+                        representation, corpus_id, content_scope,
+                    ))
+                avg_length = sum(doc[4] for doc in documents.values()) / document_count if document_count else 0
+                for page_id, (page, tokens, values, terms, length) in documents.items():
+                    for match in page.token_query_matches or ():
+                        if (match.source.cluster_id, match.source.geo, match.source.language) != (cluster_id, geo, query_language):
+                            continue
+                        if representation == "lemma":
+                            query_terms = tuple(match.query_terms)
+                        else:
+                            query_terms = tuple(_tokenize(match.source.query, page.language_code))
+                            query_terms = tuple(term.casefold() for term in query_terms if any(ch.isalnum() for ch in term))
+                        query_counts = Counter(query_terms)
+                        tfidf = bm25 = 0.0
+                        for term, qtf in query_counts.items():
+                            tf, df = terms[term], document_frequency[term]
+                            tfidf += (tf / length * (math.log((document_count + 1) / (df + 1)) + 1) * qtf) if length else 0
+                            idf = math.log(1 + (document_count - df + 0.5) / (df + 0.5))
+                            denominator = tf + 1.5 * (1 - 0.75 + 0.75 * length / avg_length) if avg_length else 0
+                            bm25 += idf * tf * 2.5 / denominator * qtf if denominator else 0
+                        query_out.append(QueryRelevance(
+                            cluster_id, match.source.query, geo, query_language, page_id, tfidf, bm25,
+                            query_terms, match_scope=match.match_scope, representation=representation,
+                            corpus_id=corpus_id, content_scope=content_scope,
+                        ))
+                    reference_tokens = sum(doc[4] for other_id, doc in documents.items() if other_id != page_id)
+                    if not length or not reference_tokens:
+                        continue
+                    reference = collection - terms
+                    for term in collection:
+                        a = terms[term]
+                        c = reference[term]
+                        score = _log_likelihood(a, length-a, c, reference_tokens-c)
+                        keyness_out.append(Keyness(
+                            page_id, doc_language, term, score,
+                            "page" if a / length > c / reference_tokens else "corpus",
+                            a, c, length, reference_tokens, a * 1000 / length, c * 1000 / reference_tokens,
+                            corpus_id, representation, corpus_id, content_scope,
+                        ))
+
+                    by_unit = {}
+                    for token, value in values:
+                        by_unit.setdefault((token.section_order, token.block_order, token.sentence_order), []).append((token, value))
+                    ngram_page_counts = Counter()
+                    bigrams = Counter()
+                    occurrences = {}
+                    for unit in by_unit.values():
+                        for n in range(1, min(5, len(unit)) + 1):
+                            for index in range(len(unit)-n+1):
+                                window = unit[index:index+n]
+                                token_values = [value for _, value in window]
+                                if any(value is None for value in token_values):
+                                    continue
+                                phrase = " ".join(token_values)
+                                ngram_page_counts[(n, phrase)] += 1
+                        for (left_token, left), (right_token, right) in pairwise(unit):
+                            if left is None or right is None:
+                                continue
+                            bigrams[(left, right)] += 1
+                            occurrences.setdefault((left, right), []).append(CollocationOccurrence(
+                                page_id, left_token.section_id,
+                                f"{page_id}:lexical-token:{left_token.order}", f"{page_id}:lexical-token:{right_token.order}",
+                                left_token.document_char_start, left_token.document_char_end,
+                                right_token.document_char_start, right_token.document_char_end,
+                            ))
+                    for (n, phrase), count in ngram_page_counts.items():
+                        ngram_key = (corpus_id, doc_language, representation, content_scope, n, phrase)
+                        ngram_counts[ngram_key] += count
+                        ngram_pages.setdefault(ngram_key, set()).add(page_id)
+                    dimension = (corpus_id, doc_language, representation, content_scope)
+                    pair_totals[dimension] += sum(bigrams.values())
+                    domain = tldextract.extract(urlsplit(page.final_url or page.url).hostname or "").top_domain_under_public_suffix
+                    for pair, count in bigrams.items():
+                        key = (*dimension, pair[0], pair[1])
+                        record = pair_records.setdefault(key, {"count": 0, "pages": set(), "domains": set(), "occurrences": []})
+                        record["count"] += count
+                        record["pages"].add(page_id)
+                        if domain:
+                            record["domains"].add(domain)
+                        record["occurrences"].extend(occurrences[pair])
+                    for (left, right), count in bigrams.items():
+                        left_marginals[(dimension, left)] += count
+                        right_marginals[(dimension, right)] += count
+    for (corpus_id, language, representation, content_scope, n, phrase), count in sorted(ngram_counts.items()):
+        key = (corpus_id, language, representation, content_scope, n, phrase)
+        ngrams_out.append(NgramStatistics(language, n, phrase, count, len(ngram_pages[key]),
+                                          tuple(sorted(ngram_pages[key])), representation, corpus_id, content_scope))
+    final_collocations = []
+    for key, row in sorted(pair_records.items()):
+        corpus_id, language, representation, content_scope, left, right = key
+        dimension = (corpus_id, language, representation, content_scope)
+        count = row["count"]
+        left_count, right_count, total = left_marginals[(dimension, left)], right_marginals[(dimension, right)], pair_totals[dimension]
+        pmi = math.log2(count * total / (left_count * right_count)) if count and left_count and right_count else 0.0
+        final_collocations.append(Collocation(
+            language, left, right, count, pmi, tuple(sorted(row["pages"])),
+            document_frequency=len(row["pages"]), domain_frequency=len(row["domains"]),
+            log_likelihood=_log_likelihood(count, left_count-count, right_count-count, total-left_count-right_count+count),
+            dice=2*count/(left_count+right_count), scope="adjacent_within_sentence_and_block",
+            occurrences=tuple(row["occurrences"]), representation=representation,
+            corpus_id=corpus_id, content_scope=content_scope,
+        ))
+    return tuple(terms_out), tuple(ngrams_out), tuple(query_out), tuple(final_collocations), tuple(keyness_out)
+
+
 def _log_likelihood(a: int, b: int, c: int, d: int) -> float:
     total = a + b + c + d
     row_one, row_two = a + b, c + d
@@ -887,8 +1205,14 @@ def _query_key(source: SerpSource) -> tuple[str, str, str | None, str | None]:
 
 
 def _result_status(pages, results):
-    if not any(page.tokens is not None for page in pages):
+    eligible = [page for page in pages if page.fetch_status == "success" and page.ingest_error is None]
+    if not eligible:
+        return "not_applicable"
+    available = sum(page.tokens is not None for page in eligible)
+    if not available:
         return "unavailable"
+    if available < len(eligible):
+        return "partial"
     return "computed" if results else "no_observations"
 
 

@@ -35,6 +35,29 @@ def test_align_tokens_skips_unmatched_form_and_preserves_later_source_coordinate
     assert all(text[start:end] == form for form, start, end in aligned)
 
 
+def test_tokenizer_recovers_uncovered_source_words_from_fallback(monkeypatch):
+    from bref.analyze import language
+
+    monkeypatch.setattr(language, "_grapheme_fallback_tokens", lambda _: ["alpha", "unexpected", "gamma"])
+
+    tokens = language._tokenize_with_offsets("alpha beta gamma", "en")
+
+    assert tokens == [("alpha", 0, 5), ("beta", 6, 10), ("gamma", 11, 16)]
+
+
+def test_mixed_script_segments_select_specialized_tokenizers():
+    from bref.analyze.language import _script_runs, _tokenize_with_offsets
+
+    text = "Russian 人工智能 English"
+
+    runs = _script_runs(text, "ru")
+    tokens = _tokenize_with_offsets(text, "ru")
+
+    assert any(adapter == "zh" for _, _, adapter in runs)
+    assert all(text[start:end] == form for form, start, end in tokens)
+    assert len(tokens) < len(text)
+
+
 def test_align_tokens_preserves_monotonic_repeated_and_combining_source_spans():
     from bref.analyze.language import _align_tokens
 
@@ -356,19 +379,26 @@ def test_unicode_fallback_tokenizes_multiple_scripts_without_lemmas(monkeypatch)
 
         result = analyze_language([page], [extract_structure(page)])[0]
 
-        assert any(token.form == expected for token in result.tokens), language
+        assert any(expected in token.form for token in result.tokens), language
         assert all(token.lemma is None for token in result.tokens)
-        assert dict(result.operation_statuses)["tokenization"] == "computed"
-        assert result.analysis_status == "complete"
+        assert dict(result.operation_statuses)["tokenization"] in {"computed", "partial"}
+        if dict(result.operation_statuses)["tokenization"] == "partial":
+            assert result.tokenization_warnings
+        assert result.analysis_status in {"complete", "partial"}
         assert result.token_offset_basis == "normalized_text_within_section"
         if language == "ar":
             assert result.tokenizer_method == "simplemma.simple_tokenizer"
             assert result.segmentation_quality_status == "baseline"
             assert result.token_unit == "word"
         else:
-            assert result.tokenizer_method == "simplemma_with_grapheme_fallback"
-            assert result.segmentation_quality_status == "fallback"
-            assert result.token_unit == "grapheme"
+            expected_method = {
+                "ja": "tinysegmenter.TinySegmenter.tokenize",
+                "zh": "jieba.tokenize",
+                "ko": "kiwipiepy.Kiwi.tokenize",
+                "th": "pythainlp.newmm",
+            }[language]
+            assert expected_method in result.tokenizer_method
+            assert result.segmentation_quality_status in {"fallback", "mixed_script_word_segmentation"}
 
 
 def test_uses_language_specific_word_segmenters_with_canonical_offsets(monkeypatch):

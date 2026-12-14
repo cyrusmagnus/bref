@@ -9,7 +9,7 @@ TEXT_BOUNDARY_TAGS = {
     "address", "article", "blockquote", "br", "button", "dd", "div", "dl", "dt",
     "figcaption", "figure", "footer", "h1", "h2", "h3", "h4", "h5", "h6",
     "header", "hr", "li", "main", "nav", "ol", "p", "pre", "section",
-    "table", "td", "th", "tr", "ul", "a",
+    "table", "td", "th", "tr", "ul", "a", "summary",
 }
 _HEADING_TAGS = {f"h{level}" for level in range(1, 7)}
 _GENERIC_BOUNDARY_TAGS = TEXT_BOUNDARY_TAGS - {"a", "br", "button", "hr"}
@@ -26,6 +26,7 @@ _FRAGMENT_KINDS = {
     "blockquote": "quote",
     "dt": "definition_term",
     "dd": "definition",
+    "summary": "details_summary",
     "figcaption": "caption",
 }
 TEXT_FRAGMENT_TAGS = frozenset(_FRAGMENT_KINDS)
