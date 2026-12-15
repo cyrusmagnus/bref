@@ -1,13 +1,57 @@
 import json
 
-from bref.analyze.corpus import analyze_corpus
+from bref.analyze.corpus import TermStatistics, analyze_corpus
 from bref.analyze.document import build_document
 from bref.analyze.export import export_analysis
 from bref.analyze.facts import analyze_facts
 from bref.analyze.ingest import IngestedPage
 from bref.analyze.language import analyze_language, find_kwic
-from bref.analyze.research import _keyphrase_artifacts
+from bref.analyze.research import _keyphrase_artifacts, _top_by_language, _top_n
 from bref.analyze.structure import extract_structure
+
+
+def test_bounded_research_previews_match_full_sort_and_grouping():
+    rows = [
+        TermStatistics(
+            language="en" if index % 2 else "ru",
+            term=f"term-{index:03}",
+            collection_frequency=index % 13,
+            document_frequency=index % 7,
+            idf=1.0,
+            page_frequencies=(),
+            tf_idf=(),
+            representation="lemma" if index % 3 else "surface",
+        )
+        for index in range(137)
+    ]
+    key = lambda item: (
+        -item.collection_frequency,
+        -item.document_frequency,
+        item.language,
+        item.representation,
+        item.term,
+    )
+    full_sorted = sorted(rows, key=key)
+
+    assert _top_n(iter(rows), 7, key) == full_sorted[:7]
+    actual = _top_by_language(
+        iter(rows), 7, "corpus.json:term_statistics", [], key, lambda item: item.term
+    )
+    expected = {}
+    for language in sorted({item.language for item in rows}):
+        group = [item for item in full_sorted if item.language == language]
+        expected[language] = {
+            "sort_method": [],
+            "total_count": len(group),
+            "shown_count": min(len(group), 7),
+            "full_data_reference": "corpus.json:term_statistics",
+            "language": language,
+            "corpus_id": None,
+            "aggregation_scope": "language_group",
+            "content_scope": "all_extracted_content",
+            "items": [item.term for item in group[:7]],
+        }
+    assert actual == expected
 
 
 def _page(language: str, text: str) -> IngestedPage:

@@ -1,8 +1,14 @@
-from dataclasses import replace
+import json
+from dataclasses import fields, replace
+from io import BytesIO
+from itertools import islice
+from pathlib import Path
 
 import pytest
 
-from bref.analyze.corpus import analyze_corpus
+import bref.analyze.corpus as corpus_module
+from bref.analyze.corpus import _cooccurrences, _iter_pair_indices, analyze_corpus
+from bref.analyze.export import _write_json
 from bref.analyze.facts import FactCandidate, FactsPage
 from bref.analyze.language import (
     LanguagePage,
@@ -12,10 +18,105 @@ from bref.analyze.language import (
     TokenOccurrence,
     TokenQueryMatch,
 )
+from bref.analyze.spill import SpillableRecords
 from bref.analyze.structure import BlockObservation, StructurePage
 from bref.fetch.input import SerpSource
 
 SOURCE = SerpSource("cluster-a", "casino бонус", "pl", "pl", 1, 1)
+
+
+def test_cooccurrence_pair_indices_are_generated_lazily_and_respect_window():
+    pairs = _iter_pair_indices(1_000_000_000, 2)
+
+    assert list(islice(pairs, 5)) == [(0, 1), (0, 2), (1, 2), (1, 3), (2, 3)]
+
+
+def test_spilled_cooccurrence_aggregation_matches_in_memory_results():
+    _, languages, _ = _records()
+    page = replace(
+        languages[0],
+        tokens=tuple(
+            TokenOccurrence(
+                None, index, term, term, index * 6, index * 6 + len(term),
+                sentence_order=0, block_order=0, zone="main",
+            )
+            for index, term in enumerate(("hotel", "room", "hotel", "price"))
+        ),
+    )
+
+    spilled = _cooccurrences((page,), spill_threshold=1)
+    in_memory = _cooccurrences((page,), spill_threshold=1000)
+
+    assert tuple(spilled) == in_memory
+    assert tuple(spilled) == tuple(_cooccurrences((page,), spill_threshold=1))
+    store_path = spilled._store._temporary_directory.name
+    spilled.close()
+    assert not Path(store_path).exists()
+    with pytest.raises(RuntimeError, match="closed"):
+        tuple(spilled)
+
+
+def test_corpus_result_spilling_preserves_statistics_and_serialized_data(monkeypatch):
+    structures, languages, facts = _records()
+    languages = tuple(
+        replace(
+            page,
+            tokens=tuple(
+                TokenOccurrence(
+                    None, index, term, term, index * 6, index * 6 + len(term),
+                    sentence_order=0, block_order=0, zone="main",
+                )
+                for index, term in enumerate(("hotel", "room", "price"))
+            ),
+        )
+        if page.fetch_status == "success" else page
+        for page in languages
+    )
+    expected = analyze_corpus(structures, languages, facts)
+    monkeypatch.setattr(
+        corpus_module, "SpillableRecords", lambda: SpillableRecords(threshold=1)
+    )
+    spilled = analyze_corpus(structures, languages, facts)
+
+    for field in fields(spilled):
+        actual = getattr(spilled, field.name)
+        wanted = getattr(expected, field.name)
+        if isinstance(actual, (tuple, list)):
+            assert actual == wanted
+        else:
+            assert tuple(actual) == tuple(wanted)
+    actual_json, expected_json = BytesIO(), BytesIO()
+    _write_json(actual_json, spilled)
+    _write_json(expected_json, expected)
+    assert actual_json.getvalue() == expected_json.getvalue()
+    spilled.close()
+
+
+def test_corpus_json_streams_spilled_cooccurrences_without_changing_records():
+    structures, languages, facts = _records()
+    page = replace(
+        languages[0],
+        tokens=tuple(
+            TokenOccurrence(
+                None, index, term, term, index * 6, index * 6 + len(term),
+                sentence_order=0, block_order=0, zone="main",
+            )
+            for index, term in enumerate(("hotel", "room", "price"))
+        ),
+    )
+    corpus = analyze_corpus(structures, (page, *languages[1:]), facts)
+    spilled = _cooccurrences((page,), spill_threshold=1)
+    expected = _cooccurrences((page,), spill_threshold=1000)
+    output = BytesIO()
+    expected_output = BytesIO()
+
+    _write_json(output, replace(corpus, cooccurrences=spilled))
+    _write_json(expected_output, replace(corpus, cooccurrences=expected))
+
+    spilled_rows = json.loads(output.getvalue())["cooccurrences"]
+    expected_rows = json.loads(expected_output.getvalue())["cooccurrences"]
+    assert spilled_rows == expected_rows
+    spilled.close()
 
 
 def _records():

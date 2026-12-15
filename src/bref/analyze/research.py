@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from hashlib import sha256
 from importlib import resources
@@ -37,20 +38,26 @@ def build_research_artifacts(
     )
     evidence = _evidence_views(structures, facts, documents_by_id, languages_by_id)
     successful = sum(page.fetch_status == "success" for page in structures)
-    terms = sorted(
+    term_key = lambda item: (
+        -item.collection_frequency, -item.document_frequency,
+        item.language, item.representation, item.term,
+    )
+    ngram_key = lambda item: (
+        -item.occurrence_count, -item.document_frequency,
+        item.language, item.representation, item.n, item.term,
+    )
+    terms = _top_n(
         (item for item in corpus.term_statistics if item.corpus_id is None),
-        key=lambda item: (
-            -item.collection_frequency, -item.document_frequency,
-            item.language, item.representation, item.term,
-        ),
+        summary_limit,
+        term_key,
     )
-    ngrams = sorted(
+    term_count = sum(item.corpus_id is None for item in corpus.term_statistics)
+    ngrams = _top_n(
         (item for item in corpus.ngram_statistics if item.corpus_id is None),
-        key=lambda item: (
-            -item.occurrence_count, -item.document_frequency,
-            item.language, item.representation, item.n, item.term,
-        ),
+        summary_limit,
+        ngram_key,
     )
+    ngram_count = sum(item.corpus_id is None for item in corpus.ngram_statistics)
     domains = sorted({urlsplit(page.url).hostname for page in structures if urlsplit(page.url).hostname})
     query_rows = [
         {
@@ -96,8 +103,8 @@ def build_research_artifacts(
         "top_terms": {
             "sort": ["collection_frequency:desc", "document_frequency:desc", "language:asc", "term:asc"],
             "sort_method": ["collection_frequency:desc", "document_frequency:desc", "language:asc", "representation:asc", "term:asc"],
-            "total_count": len(terms),
-            "shown_count": min(len(terms), summary_limit),
+            "total_count": term_count,
+            "shown_count": min(term_count, summary_limit),
             "aggregation_scope": "all_languages_combined_not_comparable",
             "corpus_id": None,
             "content_scope": "all_languages_combined",
@@ -115,8 +122,9 @@ def build_research_artifacts(
             ],
         },
         "top_terms_by_language": _top_by_language(
-            terms, summary_limit, "corpus.json:term_statistics",
+            corpus.term_statistics, summary_limit, "corpus.json:term_statistics",
             ["collection_frequency:desc", "document_frequency:desc", "term:asc"],
+            term_key,
             lambda item: {
                 "representation": item.representation,
                 "term": item.term,
@@ -127,8 +135,8 @@ def build_research_artifacts(
         "top_ngrams": {
             "sort": ["occurrence_count:desc", "document_frequency:desc", "language:asc", "n:asc", "term:asc"],
             "sort_method": ["occurrence_count:desc", "document_frequency:desc", "language:asc", "representation:asc", "n:asc", "term:asc"],
-            "total_count": len(ngrams),
-            "shown_count": min(len(ngrams), summary_limit),
+            "total_count": ngram_count,
+            "shown_count": min(ngram_count, summary_limit),
             "aggregation_scope": "all_languages_combined_not_comparable",
             "corpus_id": None,
             "content_scope": "all_languages_combined",
@@ -147,8 +155,9 @@ def build_research_artifacts(
             ],
         },
         "top_ngrams_by_language": _top_by_language(
-            ngrams, summary_limit, "corpus.json:ngram_statistics",
+            corpus.ngram_statistics, summary_limit, "corpus.json:ngram_statistics",
             ["occurrence_count:desc", "document_frequency:desc", "n:asc", "term:asc"],
+            ngram_key,
             lambda item: {
                 "representation": item.representation,
                 "n": item.n,
@@ -609,24 +618,40 @@ def _render_structured_page(page, document):
     return output
 
 
-def _top_by_language(items, limit, full_data_reference, sort_method, serialize):
-    groups = {}
+def _top_n(items, limit, key):
+    rows = []
+    for item in items:
+        rows.append(item)
+        if len(rows) >= limit * 2:
+            rows.sort(key=key)
+            del rows[limit:]
+    return sorted(rows, key=key)[:limit]
+
+
+def _top_by_language(items, limit, full_data_reference, sort_method, key, serialize):
+    groups = defaultdict(list)
+    counts = Counter()
     for item in items:
         if item.corpus_id is None:
-            groups.setdefault(item.language, []).append(item)
+            counts[item.language] += 1
+            rows = groups[item.language]
+            rows.append(item)
+            if len(rows) >= limit * 2:
+                rows.sort(key=key)
+                del rows[limit:]
     return {
         language: {
             "sort_method": sort_method,
-            "total_count": len(rows),
-            "shown_count": min(len(rows), limit),
+            "total_count": counts[language],
+            "shown_count": min(counts[language], limit),
             "full_data_reference": full_data_reference,
             "language": language,
             "corpus_id": None,
             "aggregation_scope": "language_group",
             "content_scope": "all_extracted_content",
-            "items": [serialize(item) for item in rows[:limit]],
+            "items": [serialize(item) for item in sorted(groups[language], key=key)[:limit]],
         }
-        for language, rows in sorted(groups.items())
+        for language in sorted(counts)
     }
 
 
@@ -774,20 +799,25 @@ def _keyphrase_artifacts(languages, documents, limit):
 
 
 def _top_terms_by_corpus(corpus: CorpusAnalysis, limit: int) -> list[dict[str, object]]:
-    terms_by_corpus = {}
+    terms_by_corpus = defaultdict(list)
+    term_counts = Counter()
+    sort_key = lambda item: (-item.frequency, -item.document_frequency, item.term)
     for item in corpus.scoped_term_statistics:
         key = (item.scope, item.key, item.token_representation)
-        terms_by_corpus.setdefault(key, []).append(item)
+        term_counts[key] += 1
+        rows = terms_by_corpus[key]
+        rows.append(item)
+        if len(rows) >= limit * 2:
+            rows.sort(key=sort_key)
+            del rows[limit:]
     definitions = {
         (item.scope, item.key, item.token_representation): item
         for item in corpus.corpus_definitions
     }
     results = []
     for key in sorted(definitions):
-        rows = sorted(
-            terms_by_corpus.get(key, ()),
-            key=lambda item: (-item.frequency, -item.document_frequency, item.term),
-        )
+        rows = sorted(terms_by_corpus.get(key, ()), key=sort_key)[:limit]
+        total_term_count = term_counts[key]
         definition = definitions[key]
         results.append({
             "scope": definition.scope,
@@ -807,8 +837,8 @@ def _top_terms_by_corpus(corpus: CorpusAnalysis, limit: int) -> list[dict[str, o
             "page_ids": definition.page_ids,
             "page_count": len(definition.page_ids),
             "token_count": definition.token_count,
-            "total_term_count": len(rows),
-            "shown_count": min(len(rows), limit),
+            "total_term_count": total_term_count,
+            "shown_count": min(total_term_count, limit),
             "sort_method": ["frequency:desc", "document_frequency:desc", "term:asc"],
             "full_data_reference": "corpus.json:scoped_term_statistics",
             "items": [

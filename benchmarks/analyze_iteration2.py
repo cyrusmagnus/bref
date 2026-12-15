@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import platform
 import tempfile
+import threading
 import time
 import tracemalloc
 from pathlib import Path
 
+try:
+    import psutil
+except ImportError:
+    psutil = None
+
+import bref.analyze.corpus as corpus_module
+import bref.analyze.runner as runner_module
 from bref.analyze.runner import run_analysis
 
 
@@ -42,7 +51,49 @@ def _fixture_page(index: int, block_count: int) -> str:
     )
 
 
-def run(page_count: int, block_count: int) -> dict[str, object]:
+class _MemorySampler:
+    def __init__(self) -> None:
+        self._stop = threading.Event()
+        self.peak_rss_bytes: int | None = None
+        self.peak_uss_bytes: int | None = None
+        self._thread: threading.Thread | None = None
+
+    def __enter__(self):
+        if psutil is not None:
+            self._process = psutil.Process()
+            self._thread = threading.Thread(target=self._sample, daemon=True)
+            self._thread.start()
+        return self
+
+    def _sample(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self._record()
+            except psutil.Error:
+                pass
+            self._stop.wait(0.1)
+
+    def _record(self) -> None:
+        memory = self._process.memory_info()
+        self.peak_rss_bytes = max(self.peak_rss_bytes or 0, memory.rss)
+        try:
+            uss = self._process.memory_full_info().uss
+        except (AttributeError, psutil.Error):
+            return
+        self.peak_uss_bytes = max(self.peak_uss_bytes or 0, uss)
+
+    def __exit__(self, *_exc_info) -> None:
+        if self._thread is not None:
+            self._stop.set()
+            self._thread.join()
+            self._record()
+
+
+def run(
+    page_count: int,
+    block_count: int,
+    cooccurrence_spill_threshold: int = 2_000,
+) -> dict[str, object]:
     with tempfile.TemporaryDirectory(prefix="bref-analyze-baseline-") as temporary:
         root = Path(temporary)
         html_dir = root / "data" / "html"
@@ -76,8 +127,52 @@ def run(page_count: int, block_count: int) -> dict[str, object]:
             encoding="utf-8",
         )
         tracemalloc.start()
+        stage_memory = {}
+        process = psutil.Process() if psutil is not None else None
+
+        def record_stage(name: str) -> None:
+            current, _peak = tracemalloc.get_traced_memory()
+            row = stage_memory.setdefault(name, {
+                "tracemalloc_current_bytes": 0,
+                "rss_bytes": 0,
+                "uss_bytes": 0,
+            })
+            row["tracemalloc_current_bytes"] = max(row["tracemalloc_current_bytes"], current)
+            if process is not None:
+                try:
+                    row["rss_bytes"] = max(row["rss_bytes"], process.memory_info().rss)
+                    row["uss_bytes"] = max(row["uss_bytes"], process.memory_full_info().uss)
+                except psutil.Error:
+                    pass
+
+        instrumented = []
+
+        def instrument(module, name: str) -> None:
+            original = getattr(module, name)
+            instrumented.append((module, name, original))
+
+            @functools.wraps(original)
+            def measured(*args, **kwargs):
+                if module is corpus_module and name == "_cooccurrences":
+                    kwargs.setdefault("spill_threshold", cooccurrence_spill_threshold)
+                result = original(*args, **kwargs)
+                record_stage(name)
+                return result
+
+            setattr(module, name, measured)
+
+        for name in ("build_document", "extract_structure", "analyze_language", "analyze_facts", "analyze_corpus", "export_analysis"):
+            instrument(runner_module, name)
+        for name in ("_lexical_aggregates", "_composite_lexical_metrics", "_scoped_corpora", "_section_relevance", "_cooccurrences"):
+            instrument(corpus_module, name)
+
         started = time.perf_counter()
-        output_manifest = run_analysis(manifest_path, root)
+        try:
+            with _MemorySampler() as memory:
+                output_manifest = run_analysis(manifest_path, root)
+        finally:
+            for module, name, original in reversed(instrumented):
+                setattr(module, name, original)
         elapsed = time.perf_counter() - started
         _, peak_bytes = tracemalloc.get_traced_memory()
         tracemalloc.stop()
@@ -96,6 +191,10 @@ def run(page_count: int, block_count: int) -> dict[str, object]:
             "html_bytes": html_bytes,
             "elapsed_seconds": round(elapsed, 3),
             "python_peak_tracemalloc_bytes": peak_bytes,
+            "process_peak_rss_bytes": memory.peak_rss_bytes,
+            "process_peak_uss_bytes": memory.peak_uss_bytes,
+            "rss_measurement": "psutil" if psutil is not None else "unavailable",
+            "stage_memory": stage_memory,
             "artifact_bytes": sum(artifact_sizes.values()),
             "artifact_file_count": len(artifact_sizes),
             "artifact_bytes_by_name": artifact_sizes,
@@ -108,10 +207,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pages", type=int, default=20)
     parser.add_argument("--blocks", type=int, default=30)
+    parser.add_argument("--cooccurrence-spill-threshold", type=int, default=2_000)
     args = parser.parse_args()
-    if args.pages < 1 or args.blocks < 1:
-        parser.error("--pages and --blocks must be positive")
-    print(json.dumps(run(args.pages, args.blocks), indent=2, sort_keys=True))
+    if args.pages < 1 or args.blocks < 1 or args.cooccurrence_spill_threshold < 1:
+        parser.error("--pages, --blocks, and --cooccurrence-spill-threshold must be positive")
+    print(json.dumps(
+        run(args.pages, args.blocks, args.cooccurrence_spill_threshold),
+        indent=2,
+        sort_keys=True,
+    ))
 
 
 if __name__ == "__main__":

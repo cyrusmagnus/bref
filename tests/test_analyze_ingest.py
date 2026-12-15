@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from bref.analyze.ingest import ingest_fetch_manifest
+from bref.analyze.ingest import ingest_fetch_manifest, load_page_html
 
 
 def _page(
@@ -75,6 +75,22 @@ def test_loads_html_and_preserves_fetch_provenance_without_modifying_inputs(tmp_
     assert record.ingest_error is None
     assert manifest_path.read_bytes() == original_manifest
     assert html_path.read_bytes() == original_html
+
+
+def test_can_ingest_metadata_without_loading_html_and_load_one_page_on_demand(tmp_path):
+    page = _page(url="https://example.com/lazy", html_path="data/html/lazy.html")
+    manifest_path = _write_manifest(tmp_path, [page])
+    html_path = tmp_path / "data" / "html" / "lazy.html"
+    html_path.parent.mkdir(parents=True)
+    html_path.write_text("<html>lazy content</html>", encoding="utf-8")
+
+    records = ingest_fetch_manifest(manifest_path, tmp_path, include_html=False)
+
+    assert records[0].html is None
+    assert records[0].ingest_error is None
+    loaded = load_page_html(records[0], tmp_path)
+    assert loaded.html == "<html>lazy content</html>"
+    assert records[0].html is None
 
 
 def test_retains_failed_fetch_record_without_reading_html(tmp_path):

@@ -1,6 +1,6 @@
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -21,7 +21,9 @@ class IngestedPage:
     ingest_error: str | None
 
 
-def ingest_fetch_manifest(manifest_path: Path, project_root: Path) -> list[IngestedPage]:
+def ingest_fetch_manifest(
+    manifest_path: Path, project_root: Path, *, include_html: bool = True
+) -> list[IngestedPage]:
     try:
         document = json.loads(manifest_path.read_bytes().decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -54,7 +56,7 @@ def ingest_fetch_manifest(manifest_path: Path, project_root: Path) -> list[Inges
 
         html = None
         ingest_error = None
-        if status == "success":
+        if status == "success" and include_html:
             try:
                 html = html_target.read_bytes().decode("utf-8")
             except (OSError, UnicodeDecodeError) as read_error:
@@ -75,6 +77,17 @@ def ingest_fetch_manifest(manifest_path: Path, project_root: Path) -> list[Inges
             )
         )
     return records
+
+
+def load_page_html(page: IngestedPage, project_root: Path) -> IngestedPage:
+    """Load one page's source HTML without retaining other pages' HTML."""
+    if page.fetch_status != "success":
+        return page
+    try:
+        html = _resolve_html_path(project_root, page.html_path).read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        return replace(page, html=None, ingest_error=type(error).__name__)
+    return replace(page, html=html, ingest_error=None)
 
 
 def _resolve_html_path(project_root: Path, relative_path: str) -> Path:

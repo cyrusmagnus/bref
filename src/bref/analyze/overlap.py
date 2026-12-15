@@ -35,6 +35,10 @@ class FuzzyFragmentOverlap:
 def exact_fragment_overlaps(
     documents: tuple[CanonicalDocument, ...],
 ) -> tuple[ExactFragmentOverlap, ...]:
+    return tuple(iter_exact_fragment_overlaps(documents))
+
+
+def iter_exact_fragment_overlaps(documents: tuple[CanonicalDocument, ...]):
     groups: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
     for document in documents:
         for fragment in document.fragments:
@@ -45,7 +49,7 @@ def exact_fragment_overlaps(
                 digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
                 groups[(fragment.kind, digest)].append((document.page_id, fragment.fragment_id))
 
-    return tuple(
+    yield from (
         ExactFragmentOverlap(
             content_hash=digest,
             normalization="whitespace_casefold",
@@ -66,6 +70,23 @@ def fuzzy_fragment_overlaps(
     min_length_ratio: float = 0.8,
     max_posting: int = 500,
 ) -> tuple[FuzzyFragmentOverlap, ...]:
+    return tuple(iter_fuzzy_fragment_overlaps(
+        documents,
+        threshold=threshold,
+        min_length=min_length,
+        min_length_ratio=min_length_ratio,
+        max_posting=max_posting,
+    ))
+
+
+def iter_fuzzy_fragment_overlaps(
+    documents: tuple[CanonicalDocument, ...],
+    *,
+    threshold: float = 85.0,
+    min_length: int = 16,
+    min_length_ratio: float = 0.8,
+    max_posting: int = 500,
+):
     if not 0 <= threshold <= 100:
         raise ValueError("threshold must be between 0 and 100.")
     if min_length < 1 or not 0 < min_length_ratio <= 1 or max_posting < 2:
@@ -96,7 +117,6 @@ def fuzzy_fragment_overlaps(
                 if records[left][0] != records[right][0]:
                     candidate_pairs.add((left, right))
 
-    results = []
     parameters = (
         ("shingle_width", 3),
         ("min_length", min_length),
@@ -113,7 +133,7 @@ def fuzzy_fragment_overlaps(
         score = float(fuzz.ratio(left_text, right_text))
         if score < threshold:
             continue
-        results.append(FuzzyFragmentOverlap(
+        yield FuzzyFragmentOverlap(
             fragment_kind=left_fragment.kind,
             fragment_ids=(left_fragment.fragment_id, right_fragment.fragment_id),
             page_ids=(left_page, right_page),
@@ -123,5 +143,4 @@ def fuzzy_fragment_overlaps(
             candidate_method="shared_character_3gram",
             normalization="whitespace_casefold",
             candidate_parameters=parameters,
-        ))
-    return tuple(results)
+        )

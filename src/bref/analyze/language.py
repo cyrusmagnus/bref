@@ -54,7 +54,7 @@ class QueryMatch:
     match_scope: str = "serp_provenance"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TokenOccurrence:
     section_order: int | None
     order: int

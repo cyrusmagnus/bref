@@ -5,15 +5,17 @@ import math
 import re
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from hashlib import sha256
 from itertools import pairwise
 from urllib.parse import urlsplit
 
 import tldextract
 
+from bref.analyze.cooccurrence_store import CooccurrenceStore
 from bref.analyze.facts import FactsPage
 from bref.analyze.language import LanguagePage, TokenOccurrence, _tokenize
+from bref.analyze.spill import SpillableRecords, combine_records
 from bref.analyze.structure import StructurePage
 from bref.fetch.input import SerpSource
 
@@ -255,17 +257,24 @@ class CorpusAnalysis:
     query_coverage: tuple[QueryCoverage, ...]
     candidate_recurrence: tuple[CandidateRecurrence, ...]
     operation_statuses: tuple[tuple[str, str], ...]
-    term_statistics: tuple[TermStatistics, ...] = ()
-    ngram_statistics: tuple[NgramStatistics, ...] = ()
-    query_relevance: tuple[QueryRelevance, ...] = ()
-    collocations: tuple[Collocation, ...] = ()
-    keyness: tuple[Keyness, ...] = ()
-    content_overlaps: tuple[ContentOverlap, ...] = ()
+    term_statistics: Sequence[TermStatistics] = ()
+    ngram_statistics: Sequence[NgramStatistics] = ()
+    query_relevance: Sequence[QueryRelevance] = ()
+    collocations: Sequence[Collocation] = ()
+    keyness: Sequence[Keyness] = ()
+    content_overlaps: Sequence[ContentOverlap] = ()
     corpus_definitions: tuple[CorpusDefinition, ...] = ()
     scoped_term_statistics: tuple[ScopedTermStatistics, ...] = ()
     descriptive_page_metrics: tuple[DescriptivePageMetrics, ...] = ()
     section_relevance: tuple[SectionRelevance, ...] = ()
-    cooccurrences: tuple[Cooccurrence, ...] = ()
+    cooccurrences: Sequence[Cooccurrence] = ()
+
+    def close(self) -> None:
+        """Release any temporary disk-backed results after export or inspection."""
+        for field in fields(self):
+            close = getattr(getattr(self, field.name), "close", None)
+            if close is not None:
+                close()
 
 
 def analyze_corpus(
@@ -343,11 +352,11 @@ def analyze_corpus(
         query_coverage=query_coverage,
         candidate_recurrence=candidate_recurrence,
         operation_statuses=statuses,
-        term_statistics=lexical[0] + composite_lexical[0],
-        ngram_statistics=lexical[1] + composite_lexical[1],
-        query_relevance=lexical[2] + composite_lexical[2],
-        collocations=lexical[3] + composite_lexical[3],
-        keyness=lexical[4] + composite_lexical[4],
+        term_statistics=combine_records(lexical[0], composite_lexical[0]),
+        ngram_statistics=combine_records(lexical[1], composite_lexical[1]),
+        query_relevance=combine_records(lexical[2], composite_lexical[2]),
+        collocations=combine_records(lexical[3], composite_lexical[3]),
+        keyness=combine_records(lexical[4], composite_lexical[4]),
         content_overlaps=lexical[5],
         corpus_definitions=corpus_definitions,
         scoped_term_statistics=scoped_term_statistics,
@@ -423,31 +432,49 @@ def _section_relevance(languages: Sequence[LanguagePage]):
     return tuple(results)
 
 
-def _cooccurrences(languages: Sequence[LanguagePage], *, directional: bool = False, token_windows=(1, 2, 5, 10)):
-    records = {}
+def _iter_pair_indices(entry_count: int, max_distance: int | None):
+    for left_index in range(entry_count):
+        stop = (
+            min(entry_count, left_index + max_distance + 1)
+            if max_distance is not None
+            else entry_count
+        )
+        for right_index in range(left_index + 1, stop):
+            yield left_index, right_index
+
+
+def _cooccurrences(
+    languages: Sequence[LanguagePage],
+    *,
+    directional: bool = False,
+    token_windows=(1, 2, 5, 10),
+    spill_threshold: int = 2_000,
+):
+    records = CooccurrenceStore(spill_threshold)
     for page in languages:
         if page.tokens is None or page.fetch_status != "success" or page.ingest_error is not None:
             continue
         language = page.language_code or "undetermined"
+        host = urlsplit(page.final_url or page.url).hostname
+        domain = (
+            tldextract.extract(host).top_domain_under_public_suffix
+            if host else None
+        )
         source_groups = {(source.cluster_id, source.geo, source.language) for source in page.sources}
         for cluster_id, geo, query_language in source_groups:
             for content_scope in ("main", "full_document"):
-                selected = [
-                    token for token in page.tokens
-                    if content_scope == "full_document" or token.zone == "main"
-                ]
                 for representation in ("surface", "lemma"):
-                    represented = [
-                        (token, (token.form if representation == "surface" else token.lemma).casefold())
-                        for token in selected
-                        if (representation == "surface" or token.lemma is not None)
-                        and any(character.isalnum() for character in (token.form if representation == "surface" else token.lemma or ""))
-                    ]
                     corpus_id = _composite_corpus_id(
                         cluster_id, geo, query_language, language, content_scope, representation
                     )
                     grouped = {}
-                    for token, term in represented:
+                    for token in page.tokens:
+                        if content_scope == "main" and token.zone != "main":
+                            continue
+                        term_value = token.form if representation == "surface" else token.lemma
+                        if term_value is None or not any(character.isalnum() for character in term_value):
+                            continue
+                        term = term_value.casefold()
                         grouped.setdefault(("sentence", token.section_order, token.block_order, token.sentence_order), []).append((token, term))
                         grouped.setdefault(("paragraph", token.section_order, token.block_order, None), []).append((token, term))
                         grouped.setdefault(("section", token.section_order, None, None), []).append((token, term))
@@ -461,55 +488,26 @@ def _cooccurrences(languages: Sequence[LanguagePage], *, directional: bool = Fal
                                 *(("token_window", window, scope) for window in token_windows),
                             ])
                         for method, window, unit in method_windows:
-                            pair_indices = []
-                            if method in {"adjacent", "token_window"}:
-                                max_distance = window
-                                pair_indices = [
-                                    (left_index, right_index)
-                                    for left_index in range(len(entries))
-                                    for right_index in range(left_index + 1, min(len(entries), left_index + max_distance + 1))
-                                ]
-                            else:
-                                pair_indices = [
-                                    (left_index, right_index)
-                                    for left_index in range(len(entries))
-                                    for right_index in range(left_index + 1, len(entries))
-                                ]
-                            for left_index, right_index in pair_indices:
+                            max_distance = window if method in {"adjacent", "token_window"} else None
+                            for left_index, right_index in _iter_pair_indices(
+                                len(entries), max_distance
+                            ):
                                 left_token, left = entries[left_index]
                                 right_token, right = entries[right_index]
                                 if left == right:
                                     continue
                                 if not directional and right < left:
-                                    left, right = right, left
-                                    left_token, right_token = right_token, left_token
-                                key = (corpus_id, language, content_scope, representation, method, window, directional, unit, left, right)
-                                row = records.setdefault(key, {"frequency": 0, "pages": Counter(), "sections": set(), "domains": set(), "contexts": set(), "units": set()})
-                                row["frequency"] += 1
-                                row["pages"][page.page_id] += 1
-                                row["units"].add((page.page_id, scope, left_token.section_id, left_token.block_order, left_token.sentence_order))
-                                row["contexts"].add((page.page_id, left_token.section_id, left_token.fragment_id))
-                                for token in (left_token, right_token):
-                                    if token.section_id:
-                                        row["sections"].add(token.section_id)
-                                host = urlsplit(page.final_url or page.url).hostname
-                                if host:
-                                    domain = tldextract.extract(host).top_domain_under_public_suffix
-                                    if domain:
-                                        row["domains"].add(domain)
-    return tuple(
-        Cooccurrence(
-            language=key[1], scope=key[4],
-            window_size=key[5], left_term=key[8], right_term=key[9], frequency=value["frequency"],
-            page_counts=tuple(sorted(value["pages"].items())), section_ids=tuple(sorted(value["sections"])),
-            method=key[4], representation=key[3], corpus_id=key[0], content_scope=key[2],
-            directional=key[6], unit_of_analysis="pair_occurrence", unit_frequency=len(value["units"]),
-            domain_frequency=len(value["domains"]),
-            context_refs=tuple(sorted(value["contexts"], key=lambda item: (item[0], item[1] or "", item[2] or ""))),
-            boundary_scope=key[7],
-        )
-        for key, value in sorted(records.items())
-    )
+                                    pair_left, pair_right = right, left
+                                    pair_left_token, pair_right_token = right_token, left_token
+                                else:
+                                    pair_left, pair_right = left, right
+                                    pair_left_token, pair_right_token = left_token, right_token
+                                key = (corpus_id, language, content_scope, representation, method, window, directional, unit, pair_left, pair_right)
+                                records.add(
+                                    key, page.page_id, scope,
+                                    pair_left_token, pair_right_token, domain,
+                                )
+    return records.results()
 
 
 def _descriptive_metrics(structures, languages, facts):
@@ -838,12 +836,12 @@ def _lexical_aggregates(languages: Sequence[LanguagePage]):
             (page, terms, len(page.tokens))
         )
 
-    term_statistics = []
-    ngram_statistics = []
-    query_relevance = []
-    collocations = []
-    keyness = []
-    content_overlaps = []
+    term_statistics = SpillableRecords()
+    ngram_statistics = SpillableRecords()
+    query_relevance = SpillableRecords()
+    collocations = SpillableRecords()
+    keyness = SpillableRecords()
+    content_overlaps = SpillableRecords()
     for language, docs in documents.items():
         doc_count = len(docs)
         total_tokens = sum(length for _, _, length in docs)
@@ -1041,8 +1039,8 @@ def _lexical_aggregates(languages: Sequence[LanguagePage]):
                     )
 
     return (
-        tuple(term_statistics), tuple(ngram_statistics), tuple(query_relevance),
-        tuple(collocations), tuple(keyness), tuple(content_overlaps),
+        term_statistics.finish(), ngram_statistics.finish(), query_relevance.finish(),
+        collocations.finish(), keyness.finish(), content_overlaps.finish(),
     )
 
 
@@ -1054,7 +1052,10 @@ def _composite_lexical_metrics(languages):
         for source in page.sources:
             key = (source.cluster_id, source.geo, source.language, page.language_code or "undetermined")
             groups.setdefault(key, {})[page.page_id] = page
-    terms_out, ngrams_out, query_out, keyness_out = [], [], [], []
+    terms_out = SpillableRecords()
+    ngrams_out = SpillableRecords()
+    query_out = SpillableRecords()
+    keyness_out = SpillableRecords()
     ngram_counts, ngram_pages = Counter(), {}
     pair_records, left_marginals, right_marginals, pair_totals = {}, Counter(), Counter(), Counter()
     for (cluster_id, geo, query_language, doc_language), members in sorted(groups.items()):
@@ -1166,7 +1167,7 @@ def _composite_lexical_metrics(languages):
         key = (corpus_id, language, representation, content_scope, n, phrase)
         ngrams_out.append(NgramStatistics(language, n, phrase, count, len(ngram_pages[key]),
                                           tuple(sorted(ngram_pages[key])), representation, corpus_id, content_scope))
-    final_collocations = []
+    final_collocations = SpillableRecords()
     for key, row in sorted(pair_records.items()):
         corpus_id, language, representation, content_scope, left, right = key
         dimension = (corpus_id, language, representation, content_scope)
@@ -1181,7 +1182,10 @@ def _composite_lexical_metrics(languages):
             occurrences=tuple(row["occurrences"]), representation=representation,
             corpus_id=corpus_id, content_scope=content_scope,
         ))
-    return tuple(terms_out), tuple(ngrams_out), tuple(query_out), tuple(final_collocations), tuple(keyness_out)
+    return (
+        terms_out.finish(), ngrams_out.finish(), query_out.finish(),
+        final_collocations.finish(), keyness_out.finish(),
+    )
 
 
 def _log_likelihood(a: int, b: int, c: int, d: int) -> float:

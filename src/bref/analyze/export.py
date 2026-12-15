@@ -8,6 +8,7 @@ import tempfile
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import fields, is_dataclass, replace
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,10 @@ from bref.analyze.corpus import CorpusAnalysis
 from bref.analyze.document import CanonicalDocument
 from bref.analyze.facts import FactsPage
 from bref.analyze.language import LanguagePage
-from bref.analyze.overlap import exact_fragment_overlaps, fuzzy_fragment_overlaps
+from bref.analyze.overlap import (
+    iter_exact_fragment_overlaps,
+    iter_fuzzy_fragment_overlaps,
+)
 from bref.analyze.research import build_research_artifacts
 from bref.analyze.status import overall_analysis_status
 from bref.analyze.structure import StructurePage
@@ -46,7 +50,7 @@ def export_analysis(
         raise ValueError("Canonical documents must have unique page IDs in the same order.")
     documents_by_id = {document.page_id: document for document in documents}
 
-    page_rows = [
+    page_rows = (
         {
             "page_id": fact.page_id,
             "url": fact.url,
@@ -73,8 +77,8 @@ def export_analysis(
             "fact_extraction_errors": fact.extraction_errors,
         }
         for structure, language, fact in zip(structures, languages, facts, strict=True)
-    ]
-    structure_rows = [
+    )
+    structure_rows = (
         {
             "page_id": page.page_id,
             "title": page.title,
@@ -93,21 +97,23 @@ def export_analysis(
             "extraction_errors": page.extraction_errors,
         }
         for page in structures
-    ]
-    section_rows = [
+    )
+    section_rows = (
         section
         for document in documents
         for section in document.sections
-    ]
-    fragment_rows = [
+    )
+    fragment_rows = (
         fragment
         for document in documents
         for fragment in document.fragments
-    ]
+    )
+    section_row_count = sum(len(document.sections) for document in documents)
+    fragment_row_count = sum(len(document.fragments) for document in documents)
     fact_row_count = sum(len(page.candidates) for page in facts)
-    overlaps = (
-        *exact_fragment_overlaps(tuple(documents)),
-        *fuzzy_fragment_overlaps(tuple(documents)),
+    overlaps = chain(
+        iter_exact_fragment_overlaps(documents),
+        iter_fuzzy_fragment_overlaps(documents),
     )
     research = build_research_artifacts(
         tuple(structures), tuple(languages), tuple(facts), corpus, tuple(documents), summary_limit
@@ -116,11 +122,11 @@ def export_analysis(
         *_ARTIFACT_NAMES,
         *sorted(set(research) - set(_ARTIFACT_NAMES)),
     )
-    records: dict[str, tuple[Iterable[object], int, str]] = {
-        "pages.jsonl": (page_rows, len(page_rows), "jsonl"),
-        "structure.jsonl": (structure_rows, len(structure_rows), "jsonl"),
-        "sections.jsonl": (section_rows, len(section_rows), "jsonl"),
-        "fragments.jsonl": (fragment_rows, len(fragment_rows), "jsonl"),
+    records: dict[str, tuple[Iterable[object], int | None, str]] = {
+        "pages.jsonl": (page_rows, len(facts), "jsonl"),
+        "structure.jsonl": (structure_rows, len(structures), "jsonl"),
+        "sections.jsonl": (section_rows, section_row_count, "jsonl"),
+        "fragments.jsonl": (fragment_rows, fragment_row_count, "jsonl"),
         "language.jsonl": (languages, len(languages), "jsonl"),
         "facts.jsonl": (
             (
@@ -141,7 +147,7 @@ def export_analysis(
         "corpus.json": ((replace(corpus, keyness=()),), 1, "json"),
         "research/page_index.json": ((None,), 1, "page_index"),
         "statistics/keyness.jsonl": (corpus.keyness, len(corpus.keyness), "jsonl"),
-        "statistics/overlaps.jsonl": (overlaps, len(overlaps), "jsonl"),
+        "statistics/overlaps.jsonl": (overlaps, None, "jsonl"),
     }
 
     directory = Path(output_dir)
@@ -175,7 +181,7 @@ def export_analysis(
                     )
                 else:
                     written_count = _write_text(temporary_file, next(iter(items)))
-            if written_count != record_count:
+            if record_count is not None and written_count != record_count:
                 raise ValueError(f"Unexpected record count while writing {filename}.")
             artifact_rows.append(
                 {
@@ -201,14 +207,19 @@ def export_analysis(
             "generation_id": generation_id,
             "generation_path": generation_path.as_posix(),
             "source_manifest": source_manifest_name,
-            "page_count": len(page_rows),
+            "page_count": len(facts),
             "analysis_status_counts": dict(sorted(Counter(
-                row["analysis_status"] for row in page_rows
+                overall_analysis_status(structure, language, fact)
+                for structure, language, fact in zip(structures, languages, facts, strict=True)
             ).items())),
             "module_error_page_ids": {
-                "structure": tuple(row["page_id"] for row in page_rows if row["structure_extraction_errors"]),
-                "language": tuple(row["page_id"] for row in page_rows if row["language_analysis_status"] == "failed"),
-                "facts": tuple(row["page_id"] for row in page_rows if row["fact_extraction_errors"]),
+                "structure": tuple(
+                    page.page_id for page in structures if page.extraction_errors
+                ),
+                "language": tuple(
+                    page.page_id for page in languages if page.analysis_status == "failed"
+                ),
+                "facts": tuple(page.page_id for page in facts if page.extraction_errors),
             },
             "artifact_hash_algorithm": "sha256",
             "artifacts": artifact_rows,
@@ -303,10 +314,38 @@ def _write_json(file, value: object) -> int:
         sort_keys=True,
         default=_json_default,
     )
-    for chunk in encoder.iterencode(value):
-        file.write(chunk.encode("utf-8"))
+    if isinstance(value, CorpusAnalysis):
+        _write_corpus_json(file, value, encoder)
+    else:
+        _write_json_value(file, value, encoder)
     file.write(b"\n")
     return 1
+
+
+def _write_corpus_json(file, corpus: CorpusAnalysis, encoder: json.JSONEncoder) -> None:
+    """Stream disk-backed co-occurrences while preserving the corpus JSON schema."""
+    file.write(b"{")
+    for index, field in enumerate(sorted(fields(corpus), key=lambda item: item.name)):
+        if index:
+            file.write(b",")
+        _write_json_value(file, field.name, encoder)
+        file.write(b":")
+        value = getattr(corpus, field.name)
+        if isinstance(value, Sequence) and not isinstance(value, (tuple, list)):
+            file.write(b"[")
+            for row_index, row in enumerate(value):
+                if row_index:
+                    file.write(b",")
+                _write_json_value(file, row, encoder)
+            file.write(b"]")
+        else:
+            _write_json_value(file, value, encoder)
+    file.write(b"}")
+
+
+def _write_json_value(file, value: object, encoder: json.JSONEncoder) -> None:
+    for chunk in encoder.iterencode(value):
+        file.write(chunk.encode("utf-8"))
 
 
 def _json_default(value: Any) -> Any:
