@@ -145,6 +145,28 @@ def _analysis_records():
     return structures, languages, facts, analyze_corpus(structures, languages, facts)
 
 
+def test_ai_report_exports_curated_sources_without_full_corpus_files(tmp_path):
+    structures, languages, facts, corpus = _analysis_records()
+    output = tmp_path / "ai-report"
+
+    manifest_path = export_analysis(
+        output, structures, languages, facts, corpus, _documents(structures), report_mode="ai"
+    )
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    artifact_names = {row["filename"] for row in manifest["artifacts"]}
+    assert "README.md" in artifact_names
+    assert "facts.jsonl" in artifact_names
+    assert "research/competitors.jsonl" in artifact_names
+    assert "research/topic_signals.jsonl" in artifact_names
+    assert any(name.startswith("research/pages/") for name in artifact_names)
+    assert any(name.startswith("research/structured_pages/") for name in artifact_names)
+    assert "corpus.json" not in artifact_names
+    assert "language.jsonl" not in artifact_names
+    assert "statistics/keyness.jsonl" not in artifact_names
+    assert not (output / "corpus.json").exists()
+
+
 def test_exports_ordered_page_structure_language_facts_and_corpus(tmp_path):
     structures, languages, facts, corpus = _analysis_records()
     sibling = tmp_path / "serp.json"
@@ -195,6 +217,8 @@ def test_exports_ordered_page_structure_language_facts_and_corpus(tmp_path):
     assert (output / "statistics" / "keyness.jsonl").read_text(encoding="utf-8") == ""
     assert manifest["page_count"] == 2
     assert manifest["schema_version"] == 9
+    pages_artifact = next(row for row in manifest["artifacts"] if row["filename"] == "pages.jsonl")
+    assert (output / "pages.jsonl").samefile(output / pages_artifact["storage_path"])
     artifact_counts = {row["filename"]: row["record_count"] for row in manifest["artifacts"]}
     assert artifact_counts == {
         "pages.jsonl": 2,

@@ -1,5 +1,7 @@
 # SERP stage
 
+See the [complete CLI reference](cli.md) for all commands, configuration precedence, and output paths.
+
 ## Setup
 
 Install dependencies with `uv sync`. Set a Serper.dev key in `SERPER_API_KEY`; `SERPAPI_API_KEY` is also accepted as a compatibility fallback. Keep `.env` private and uncommitted. To load it for one command:
@@ -8,7 +10,7 @@ Install dependencies with `uv sync`. Set a Serper.dev key in `SERPER_API_KEY`; `
 uv run --env-file .env python -m bref serp --config config.test.yml
 ```
 
-The CLI sends HTTPS POSTs only to Serper.dev `/search`, with the key in `X-API-KEY` and parameters in the JSON body. It requests up to 10 results per page and fetches enough pages to cover the requested rank range (`ceil(num_results/10)`; three pages for 30). These are pagination requests, not retries.
+The CLI sends HTTPS POSTs only to Serper.dev `/search`, with the key in `X-API-KEY` and parameters in the JSON body. `SERPER_API_KEY` is preferred; `SERPAPI_API_KEY` is accepted as a compatibility fallback. It requests up to 10 results per page and fetches enough pages to cover the requested rank range (`ceil(num_results/10)`; three pages for 30). These are pagination requests, not retries.
 
 ## Configuration
 

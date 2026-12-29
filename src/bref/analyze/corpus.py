@@ -4,7 +4,7 @@ import json
 import math
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, fields
 from hashlib import sha256
 from itertools import pairwise
@@ -140,6 +140,7 @@ class Collocation:
     log_likelihood: float = 0.0
     dice: float = 0.0
     scope: str = "adjacent_within_sentence_and_block"
+    # Token-level evidence is already available in language records; duplicating it bloats corpus output.
     occurrences: tuple[CollocationOccurrence, ...] = ()
     representation: str = "lemma_or_surface_fallback"
     corpus_id: str | None = None
@@ -281,6 +282,9 @@ def analyze_corpus(
     structures: Sequence[StructurePage],
     languages: Sequence[LanguagePage],
     facts: Sequence[FactsPage],
+    *,
+    progress: Callable[[str], None] | None = None,
+    include_cooccurrences: bool = True,
 ) -> CorpusAnalysis:
     """Aggregate only observations that upstream modules actually produced."""
     _validate_pages(structures, languages, facts)
@@ -302,15 +306,38 @@ def analyze_corpus(
         for page in languages
         if page.declared_language is not None
     )
+    if progress is not None:
+        progress("Corpus stage 1/7: page, query, and fact coverage")
     format_coverage = _format_coverage(structures, structure_available)
     query_coverage = _query_coverage(languages)
     candidate_recurrence = _candidate_recurrence(facts, fact_available)
+    if progress is not None:
+        progress("Corpus stage 2/7: lexical aggregates")
     lexical = _lexical_aggregates(languages)
+    if progress is not None:
+        progress("Corpus stage 3/7: composite lexical metrics")
     composite_lexical = _composite_lexical_metrics(languages)
+    if progress is not None:
+        progress("Corpus stage 4/7: scoped corpus statistics")
     corpus_definitions, scoped_term_statistics = _scoped_corpora(languages)
+    if progress is not None:
+        progress("Corpus stage 5/7: descriptive page metrics")
     descriptive_metrics = _descriptive_metrics(structures, languages, facts)
+    if progress is not None:
+        progress("Corpus stage 6/7: section relevance")
     section_relevance = _section_relevance(languages)
-    cooccurrences = _cooccurrences(languages)
+    if include_cooccurrences:
+        if progress is not None:
+            progress(f"Corpus stage 7/7: co-occurrences across {len(languages)} pages")
+        cooccurrences = _cooccurrences(languages, progress=progress)
+        cooccurrence_status = _result_status(languages, cooccurrences)
+    else:
+        cooccurrences = ()
+        cooccurrence_status = "skipped"
+        if progress is not None:
+            progress("Corpus stage 7/7: co-occurrences skipped")
+    if progress is not None:
+        progress("Corpus stages complete; finalizing statuses")
     lexical_status = _lexical_status(languages)
 
     statuses = (
@@ -331,7 +358,7 @@ def analyze_corpus(
         ("corpus_definitions", _result_status(languages, corpus_definitions)),
         ("scoped_term_statistics", _result_status(languages, scoped_term_statistics)),
         ("section_relevance", _result_status(languages, section_relevance)),
-        ("cooccurrences", _result_status(languages, cooccurrences)),
+        ("cooccurrences", cooccurrence_status),
         ("collocations", lexical_status),
         ("keyness", lexical_status),
         ("query_relevance", lexical_status),
@@ -448,10 +475,13 @@ def _cooccurrences(
     *,
     directional: bool = False,
     token_windows=(1, 2, 5, 10),
-    spill_threshold: int = 2_000,
+    spill_threshold: int = 100_000,
+    progress: Callable[[str], None] | None = None,
 ):
     records = CooccurrenceStore(spill_threshold)
-    for page in languages:
+    for page_index, page in enumerate(languages, start=1):
+        if progress is not None:
+            progress(f"Corpus co-occurrences: page {page_index}/{len(languages)}")
         if page.tokens is None or page.fetch_status != "success" or page.ingest_error is not None:
             continue
         language = page.language_code or "undetermined"
@@ -481,16 +511,16 @@ def _cooccurrences(
                         grouped.setdefault(("document", None, None, None), []).append((token, term))
                     for (scope, _, _, _), entries in grouped.items():
                         entries.sort(key=lambda entry: entry[0].order)
-                        method_windows = [("sentence", 0, "sentence") if scope == "sentence" else ("paragraph", 0, "paragraph") if scope == "paragraph" else (scope, 0, scope)]
-                        if scope in {"sentence", "paragraph"}:
-                            method_windows.extend([
-                                ("adjacent", 1, scope),
-                                *(("token_window", window, scope) for window in token_windows),
-                            ])
+                        method_windows = (
+                            [("adjacent", 1, scope)]
+                            if scope in {"sentence", "paragraph"} else []
+                        )
+                        method_windows.extend(
+                            ("token_window", window, scope) for window in token_windows
+                        )
                         for method, window, unit in method_windows:
-                            max_distance = window if method in {"adjacent", "token_window"} else None
                             for left_index, right_index in _iter_pair_indices(
-                                len(entries), max_distance
+                                len(entries), window
                             ):
                                 left_token, left = entries[left_index]
                                 right_token, right = entries[right_index]
@@ -914,11 +944,12 @@ def _lexical_aggregates(languages: Sequence[LanguagePage]):
                     idf = math.log((doc_count + 1) / (df + 1)) + 1
                     tf_idf_score += tf / length * idf * query_frequency if length else 0.0
                     bm25_idf = math.log(1 + (doc_count - df + 0.5) / (df + 0.5))
-                    denominator = tf + 1.5 * (1 - 0.75 + 0.75 * length / average_length)
-                    bm25_score += (
-                        bm25_idf * tf * 2.5 / denominator * query_frequency
-                        if denominator and average_length else 0.0
-                    )
+                    if average_length:
+                        denominator = tf + 1.5 * (1 - 0.75 + 0.75 * length / average_length)
+                        bm25_score += (
+                            bm25_idf * tf * 2.5 / denominator * query_frequency
+                            if denominator else 0.0
+                        )
                 source = match.source
                 query_relevance.append(
                     QueryRelevance(
@@ -932,8 +963,7 @@ def _lexical_aggregates(languages: Sequence[LanguagePage]):
             other_total = total_tokens - length
             if not length or not other_total:
                 continue
-            for term in collection_frequency:
-                a = terms[term]
+            for term, a in terms.items():
                 c = collection_frequency[term] - a
                 if not a and not c:
                     continue
@@ -958,7 +988,6 @@ def _lexical_aggregates(languages: Sequence[LanguagePage]):
 
         bigram_counts: Counter[tuple[str, str]] = Counter()
         bigram_pages: dict[tuple[str, str], list[str]] = {}
-        bigram_occurrences: dict[tuple[str, str], list[CollocationOccurrence]] = {}
         left_marginals: Counter[str] = Counter()
         right_marginals: Counter[str] = Counter()
         total_pairs = 0
@@ -973,22 +1002,12 @@ def _lexical_aggregates(languages: Sequence[LanguagePage]):
             page_pairs: set[tuple[str, str]] = set()
             for section_tokens in sections.values():
                 lemmas = [(token.lemma or token.form).casefold() for token in section_tokens]
-                for (left, left_token), (right, right_token) in pairwise(zip(lemmas, section_tokens)):
+                for left, right in pairwise(lemmas):
                     pair = (left, right)
                     bigram_counts[pair] += 1
                     left_marginals[left] += 1
                     right_marginals[right] += 1
                     page_pairs.add(pair)
-                    bigram_occurrences.setdefault(pair, []).append(CollocationOccurrence(
-                        page.page_id,
-                        left_token.section_id,
-                        f"{page.page_id}:lexical-token:{left_token.order}",
-                        f"{page.page_id}:lexical-token:{right_token.order}",
-                        left_token.document_char_start,
-                        left_token.document_char_end,
-                        right_token.document_char_start,
-                        right_token.document_char_end,
-                    ))
                     total_pairs += 1
             for pair in page_pairs:
                 bigram_pages.setdefault(pair, []).append(page.page_id)
@@ -1022,7 +1041,6 @@ def _lexical_aggregates(languages: Sequence[LanguagePage]):
                         total_pairs - left_count - right_count + frequency,
                     ),
                     dice=2 * frequency / (left_count + right_count),
-                    occurrences=tuple(bigram_occurrences[(left, right)]),
                 )
             )
 
@@ -1108,10 +1126,8 @@ def _composite_lexical_metrics(languages):
                     reference_tokens = sum(doc[4] for other_id, doc in documents.items() if other_id != page_id)
                     if not length or not reference_tokens:
                         continue
-                    reference = collection - terms
-                    for term in collection:
-                        a = terms[term]
-                        c = reference[term]
+                    for term, a in terms.items():
+                        c = collection[term] - a
                         score = _log_likelihood(a, length-a, c, reference_tokens-c)
                         keyness_out.append(Keyness(
                             page_id, doc_language, term, score,
@@ -1125,7 +1141,6 @@ def _composite_lexical_metrics(languages):
                         by_unit.setdefault((token.section_order, token.block_order, token.sentence_order), []).append((token, value))
                     ngram_page_counts = Counter()
                     bigrams = Counter()
-                    occurrences = {}
                     for unit in by_unit.values():
                         for n in range(1, min(5, len(unit)) + 1):
                             for index in range(len(unit)-n+1):
@@ -1135,16 +1150,9 @@ def _composite_lexical_metrics(languages):
                                     continue
                                 phrase = " ".join(token_values)
                                 ngram_page_counts[(n, phrase)] += 1
-                        for (left_token, left), (right_token, right) in pairwise(unit):
-                            if left is None or right is None:
-                                continue
-                            bigrams[(left, right)] += 1
-                            occurrences.setdefault((left, right), []).append(CollocationOccurrence(
-                                page_id, left_token.section_id,
-                                f"{page_id}:lexical-token:{left_token.order}", f"{page_id}:lexical-token:{right_token.order}",
-                                left_token.document_char_start, left_token.document_char_end,
-                                right_token.document_char_start, right_token.document_char_end,
-                            ))
+                        for (_, left), (_, right) in pairwise(unit):
+                            if left is not None and right is not None:
+                                bigrams[(left, right)] += 1
                     for (n, phrase), count in ngram_page_counts.items():
                         ngram_key = (corpus_id, doc_language, representation, content_scope, n, phrase)
                         ngram_counts[ngram_key] += count
@@ -1154,12 +1162,11 @@ def _composite_lexical_metrics(languages):
                     domain = tldextract.extract(urlsplit(page.final_url or page.url).hostname or "").top_domain_under_public_suffix
                     for pair, count in bigrams.items():
                         key = (*dimension, pair[0], pair[1])
-                        record = pair_records.setdefault(key, {"count": 0, "pages": set(), "domains": set(), "occurrences": []})
+                        record = pair_records.setdefault(key, {"count": 0, "pages": set(), "domains": set()})
                         record["count"] += count
                         record["pages"].add(page_id)
                         if domain:
                             record["domains"].add(domain)
-                        record["occurrences"].extend(occurrences[pair])
                     for (left, right), count in bigrams.items():
                         left_marginals[(dimension, left)] += count
                         right_marginals[(dimension, right)] += count
@@ -1179,7 +1186,7 @@ def _composite_lexical_metrics(languages):
             document_frequency=len(row["pages"]), domain_frequency=len(row["domains"]),
             log_likelihood=_log_likelihood(count, left_count-count, right_count-count, total-left_count-right_count+count),
             dice=2*count/(left_count+right_count), scope="adjacent_within_sentence_and_block",
-            occurrences=tuple(row["occurrences"]), representation=representation,
+            representation=representation,
             corpus_id=corpus_id, content_scope=content_scope,
         ))
     return (

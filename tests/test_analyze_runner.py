@@ -1,5 +1,6 @@
 import json
 
+from bref.analyze import runner
 from bref.analyze.runner import run_analysis
 
 
@@ -33,10 +34,25 @@ def test_runs_local_analysis_pipeline_and_exports_all_available_evidence(tmp_pat
     manifest_before = manifest_path.read_bytes()
     html_before = html_path.read_bytes()
 
-    manifest_out = run_analysis(manifest_path, tmp_path)
+    progress = []
+    manifest_out = run_analysis(
+        manifest_path,
+        tmp_path,
+        progress=progress.append,
+        skip_cooccurrences=False,
+        report_mode="full",
+    )
 
+    assert progress[0] == "Analyze page 1/1: starting"
+    assert "Analyze page 1/1: complete" in progress
+    assert "Corpus stage 7/7: co-occurrences across 1 pages" in progress
+    assert "Corpus co-occurrences: page 1/1" in progress
+    assert progress[-1] == "Analyze complete"
     output = report_dir / "analysis"
     assert manifest_out == output / "analysis.json"
+    ai_report = report_dir / "ai-report"
+    assert (ai_report / "analysis.json").exists()
+    assert (ai_report / "README.md").exists()
     analysis_manifest = json.loads(manifest_out.read_text(encoding="utf-8"))
     assert analysis_manifest["source_manifest"] == "fetch.json"
     assert analysis_manifest["page_count"] == 1
@@ -106,3 +122,45 @@ def test_uses_explicit_output_directory(tmp_path):
     result = run_analysis(manifest_path, tmp_path, output)
 
     assert result == output / "analysis.json"
+
+
+def test_skips_page_exceptions_and_cooccurrences(tmp_path, monkeypatch):
+    report_dir = tmp_path / "reports" / "sample"
+    report_dir.mkdir(parents=True)
+    html_dir = tmp_path / "data" / "html"
+    html_dir.mkdir(parents=True)
+    (html_dir / "bad.html").write_text("<html><body>Bad</body></html>", encoding="utf-8")
+    (html_dir / "good.html").write_text("<html><body>Good text</body></html>", encoding="utf-8")
+    manifest_path = report_dir / "fetch.json"
+    manifest_path.write_text(json.dumps({
+        "input": "serp.json", "summary": {"total": 2},
+        "pages": [
+            {"url": "https://example.com/bad", "final_url": None,
+             "html_path": "data/html/bad.html", "sources": [],
+             "status": "success", "attempts": 1, "error": None},
+            {"url": "https://example.com/good", "final_url": None,
+             "html_path": "data/html/good.html", "sources": [],
+             "status": "success", "attempts": 1, "error": None},
+        ],
+    }), encoding="utf-8")
+    build_document = runner.build_document
+
+    def fail_one_page(page):
+        if page.url.endswith("/bad"):
+            raise KeyError(1)
+        return build_document(page)
+
+    monkeypatch.setattr(runner, "build_document", fail_one_page)
+    output = run_analysis(manifest_path, tmp_path, skip_cooccurrences=True)
+
+    analysis = json.loads(output.read_text(encoding="utf-8"))
+    pages = [json.loads(line) for line in (output.parent / "pages.jsonl").read_text(encoding="utf-8").splitlines()]
+    corpus = json.loads((output.parent / "corpus.json").read_text(encoding="utf-8"))
+    assert analysis["page_count"] == 1
+    skipped = analysis["skipped_pages"][0]
+    assert skipped["page_id"]
+    assert skipped["url"] == "https://example.com/bad"
+    assert skipped["stage"] == "build_document"
+    assert skipped["error"] == "KeyError: 1"
+    assert pages[0]["url"] == "https://example.com/good"
+    assert dict(corpus["operation_statuses"])["cooccurrences"] == "skipped"

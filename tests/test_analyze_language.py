@@ -512,6 +512,55 @@ def test_missing_page_language_does_not_fall_back_to_query_language():
     assert result.language_status == "undetermined"
 
 
+def test_surface_query_matching_normalizes_each_block_line_once(monkeypatch):
+    from bref.analyze import language as language_module
+
+    page = _page("query-cache", "<html lang='en'><body><p>hotel room</p></body></html>", language="en")
+    document = build_document(page)
+    block = next(item for item in document.fragments if item.kind == "paragraph")
+    sources = (
+        (SerpSource("cluster-a", "hotel", "us", "en", 1, 1), "serp_provenance"),
+        (SerpSource("cluster-a", "room", "us", "en", 1, 2), "cluster_query"),
+    )
+    tokens = (
+        language_module.TokenOccurrence(None, 0, "hotel", "hotel", 0, 5,
+                                        document_char_start=block.char_start,
+                                        document_char_end=block.char_start + 5),
+        language_module.TokenOccurrence(None, 1, "room", "room", 6, 10,
+                                        document_char_start=block.char_start + 6,
+                                        document_char_end=block.char_start + 10),
+    )
+    calls = 0
+    token_iterations = 0
+
+    class CountingTokens(tuple):
+        def __iter__(self):
+            nonlocal token_iterations
+            token_iterations += 1
+            return super().__iter__()
+
+    normalize = language_module._normalize_with_offsets
+
+    def counted(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return normalize(*args, **kwargs)
+
+    monkeypatch.setattr(language_module, "_normalize_with_offsets", counted)
+    section_order = next(
+        (section.order for section in document.sections if section.section_id == block.section_id),
+        None,
+    )
+    matches = language_module._match_queries(
+        page.page_id, document.text, sources, {section_order: [block]}, CountingTokens(tokens)
+    )
+
+    assert [match.occurrence_count for match in matches] == [1, 1]
+    assert [match.occurrences[0].token_start for match in matches] == [0, 1]
+    assert calls == 1
+    assert token_iterations == 1
+
+
 def test_exact_surface_query_match_does_not_match_inside_longer_words():
     source = SerpSource("cluster-a", "hotel", "us", "en", 1, 1)
     page = _page(

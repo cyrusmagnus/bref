@@ -943,6 +943,7 @@ def _analyze_lexical(
 ]:
     tokens = []
     source_tokens = []
+    lemma_cache: dict[str, str] = {}
     fragment_indexes = _build_fragment_indexes(fragments)
     for section_order, text in section_texts.items():
         cursor = 0
@@ -1005,10 +1006,12 @@ def _analyze_lexical(
                 if _has_sentence_boundary(text, start, cursor):
                     sentence_order += 1
                 continue
-            lemma = (
-                simplemma.lemmatize(form, language_code, low_memory=True)
-                if has_letters and language_code is not None else None
-            )
+            lemma = None
+            if has_letters and language_code is not None:
+                lemma = lemma_cache.get(form)
+                if lemma is None:
+                    lemma = simplemma.lemmatize(form, language_code, low_memory=True)
+                    lemma_cache[form] = lemma
             tokens.append(TokenOccurrence(
                 section_order, len(tokens), form, lemma, start, cursor,
                 sentence_order, block_order, token_kind, document_start, document_end,
@@ -1248,60 +1251,76 @@ def _match_queries(
     text_by_section: dict[int | None, list[DocumentFragment]],
     tokens: tuple[TokenOccurrence, ...],
 ) -> tuple[QueryMatch, ...]:
+    token_spans = sorted(
+        (
+            (token.document_char_start, token.document_char_end, token)
+            for token in tokens
+            if token.document_char_start is not None and token.document_char_end is not None
+        ),
+        key=lambda item: item[0],
+    )
+    token_starts = tuple(start for start, _, _ in token_spans)
+    normalized_sources = tuple(
+        (source, scope, _normalize_text(source.query).casefold())
+        for source, scope in sources
+    )
+    normalized_lines = []
+    for section_order, blocks in text_by_section.items():
+        for block in blocks:
+            line_offset = 0
+            for line in block.text.splitlines(keepends=True) or [block.text]:
+                visible_line = line.rstrip("\r\n")
+                text, offsets = _normalize_with_offsets(visible_line, block.char_start + line_offset)
+                folded_text, folded_offsets = _casefold_with_offsets(text, offsets)
+                normalized_lines.append((section_order, block, folded_text, folded_offsets))
+                line_offset += len(line)
+
     matches = []
-    for source, scope in sources:
-        query = _normalize_text(source.query).casefold()
+    for source, scope, query in normalized_sources:
         occurrences = []
         occurrence_count = 0
         if query:
-            for section_order, blocks in text_by_section.items():
-                for block in blocks:
-                    line_offset = 0
-                    for line in block.text.splitlines(keepends=True) or [block.text]:
-                        visible_line = line.rstrip("\r\n")
-                        text, offsets = _normalize_with_offsets(visible_line, block.char_start + line_offset)
-                        folded_text, folded_offsets = _casefold_with_offsets(text, offsets)
-                        start = 0
-                        while (position := folded_text.find(query, start)) >= 0:
-                            end = position + len(query)
-                            left_boundary = position == 0 or not _is_word_character(folded_text[position - 1])
-                            right_boundary = end == len(folded_text) or not _is_word_character(folded_text[end])
-                            if left_boundary and right_boundary:
-                                occurrence_count += 1
-                                document_start = folded_offsets[position]
-                                document_end = folded_offsets[end - 1] + 1
-                                matching_tokens = [
-                                    token for token in tokens
-                                    if token.document_char_start is not None
-                                    and token.document_char_end is not None
-                                    and document_start <= token.document_char_start
-                                    and token.document_char_end <= document_end
-                                ]
-                                query_id = _query_id(source)
-                                ordinal = len(occurrences)
-                                first_token = matching_tokens[0] if matching_tokens else None
-                                last_token = matching_tokens[-1] if matching_tokens else None
-                                local_start = document_start - block.char_start
-                                occurrences.append(QueryOccurrence(
-                                    section_order=section_order,
-                                    context=_context(block.text, local_start, document_end - document_start),
-                                    match_type="case_insensitive_surface",
-                                    occurrence_id=f"{query_id}:occurrence:{ordinal}",
-                                    query_id=query_id,
-                                    page_id=page_id,
-                                    section_id=block.section_id,
-                                    fragment_id=block.fragment_id,
-                                    sentence_id=(
-                                        f"{block.fragment_id}:sentence:{sum(character in '.!?。！？' for character in document_text[block.char_start:document_start])}"
-                                    ),
-                                    token_start=first_token.order if first_token else None,
-                                    token_end=last_token.order + 1 if last_token else None,
-                                    document_char_start=document_start,
-                                    document_char_end=document_end,
-                                    raw_match=document_text[document_start:document_end],
-                                ))
-                            start = position + len(query)
-                        line_offset += len(line)
+            query_id = _query_id(source)
+            for section_order, block, folded_text, folded_offsets in normalized_lines:
+                start = 0
+                while (position := folded_text.find(query, start)) >= 0:
+                    end = position + len(query)
+                    left_boundary = position == 0 or not _is_word_character(folded_text[position - 1])
+                    right_boundary = end == len(folded_text) or not _is_word_character(folded_text[end])
+                    if left_boundary and right_boundary:
+                        occurrence_count += 1
+                        document_start = folded_offsets[position]
+                        document_end = folded_offsets[end - 1] + 1
+                        token_start = bisect_left(token_starts, document_start)
+                        token_end = bisect_left(token_starts, document_end)
+                        matching_tokens = [
+                            token
+                            for _, token_document_end, token in token_spans[token_start:token_end]
+                            if token_document_end <= document_end
+                        ]
+                        ordinal = len(occurrences)
+                        first_token = matching_tokens[0] if matching_tokens else None
+                        last_token = matching_tokens[-1] if matching_tokens else None
+                        local_start = document_start - block.char_start
+                        occurrences.append(QueryOccurrence(
+                            section_order=section_order,
+                            context=_context(block.text, local_start, document_end - document_start),
+                            match_type="case_insensitive_surface",
+                            occurrence_id=f"{query_id}:occurrence:{ordinal}",
+                            query_id=query_id,
+                            page_id=page_id,
+                            section_id=block.section_id,
+                            fragment_id=block.fragment_id,
+                            sentence_id=(
+                                f"{block.fragment_id}:sentence:{sum(character in '.!?。！？' for character in document_text[block.char_start:document_start])}"
+                            ),
+                            token_start=first_token.order if first_token else None,
+                            token_end=last_token.order + 1 if last_token else None,
+                            document_char_start=document_start,
+                            document_char_end=document_end,
+                            raw_match=document_text[document_start:document_end],
+                        ))
+                    start = position + len(query)
         matches.append(QueryMatch(source, occurrence_count, tuple(occurrences), scope))
     return tuple(matches)
 

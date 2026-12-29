@@ -95,7 +95,7 @@ def combine_records(first: Sequence[Any], second: Sequence[Any]) -> Sequence[Any
 class SpillableRecords:
     """Keep small results in memory and spool larger sequences to a temp file."""
 
-    def __init__(self, threshold: int = 20_000) -> None:
+    def __init__(self, threshold: int = 2_000) -> None:
         if threshold < 1:
             raise ValueError("threshold must be positive.")
         self._threshold = threshold

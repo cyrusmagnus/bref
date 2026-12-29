@@ -5,12 +5,12 @@ import json
 import os
 import shutil
 import tempfile
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import fields, is_dataclass, replace
 from itertools import chain
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from bref.analyze.corpus import CorpusAnalysis
 from bref.analyze.document import CanonicalDocument
@@ -31,6 +31,14 @@ _ARTIFACT_NAMES = (
     "research/overview.md", "research/summary.json", "research/competitors.jsonl",
     "research/corpus_summary.json", "research/data_index.json", "research/page_index.json",
 )
+_AI_REPORT_NAMES = (
+    "README.md", "facts.jsonl", "statistics/overlaps.jsonl",
+    "research/competitors.jsonl", "research/analysis_status.json",
+    "research/keyphrases.jsonl", "research/keyphrase_status.jsonl",
+    "research/topic_signals.jsonl",
+    "research/evidence/commercial.jsonl", "research/evidence/authorship.jsonl",
+    "research/evidence/geo-aeo.jsonl", "research/evidence/international-seo.jsonl",
+)
 
 
 def export_analysis(
@@ -42,8 +50,11 @@ def export_analysis(
     documents: Sequence[CanonicalDocument],
     summary_limit: int = 50,
     source_manifest_name: str | None = None,
+    skipped_pages: Sequence[Mapping[str, str]] = (),
+    report_mode: Literal["ai", "full"] = "full",
+    research_artifacts: Mapping[str, object] | None = None,
 ) -> Path:
-    """Export completed page analyses and corpus observations."""
+    """Export either the AI-ready evidence packet or the full analysis."""
     _validate_pages(structures, languages, facts, corpus)
     document_ids = tuple(document.page_id for document in documents)
     if len(set(document_ids)) != len(document_ids) or document_ids != corpus.page_ids:
@@ -115,12 +126,15 @@ def export_analysis(
         iter_exact_fragment_overlaps(documents),
         iter_fuzzy_fragment_overlaps(documents),
     )
-    research = build_research_artifacts(
+    if report_mode not in ("ai", "full"):
+        raise ValueError("report_mode must be 'ai' or 'full'.")
+    research = research_artifacts or build_research_artifacts(
         tuple(structures), tuple(languages), tuple(facts), corpus, tuple(documents), summary_limit
     )
     artifact_names = (
-        *_ARTIFACT_NAMES,
-        *sorted(set(research) - set(_ARTIFACT_NAMES)),
+        (*_AI_REPORT_NAMES, *_ai_markdown_names(research))
+        if report_mode == "ai"
+        else (*_ARTIFACT_NAMES, *sorted(set(research) - set(_ARTIFACT_NAMES)))
     )
     records: dict[str, tuple[Iterable[object], int | None, str]] = {
         "pages.jsonl": (page_rows, len(facts), "jsonl"),
@@ -163,6 +177,29 @@ def export_analysis(
             record_count = len(value) if isinstance(value, list) else 1
             format_name = "jsonl" if filename.endswith(".jsonl") else "markdown" if filename.endswith(".md") else "json"
             records[filename] = (value if isinstance(value, list) else (value,), record_count, format_name)
+        if report_mode == "ai":
+            selected_keyphrases = _select_ai_keyphrases(
+                research["research/keyphrases.jsonl"], corpus.query_coverage
+            )
+            records["README.md"] = (
+                (_ai_readme(research, len(selected_keyphrases)),), 1, "markdown"
+            )
+            records["research/keyphrases.jsonl"] = (
+                selected_keyphrases, len(selected_keyphrases), "jsonl"
+            )
+            keyphrase_statuses = research["research/keyphrase_status.jsonl"]
+            compact_statuses = [
+                {key: value for key, value in row.items() if key != "unlinked_phrases"}
+                for row in keyphrase_statuses
+                if isinstance(row, Mapping)
+            ] if isinstance(keyphrase_statuses, list) else []
+            records["research/keyphrase_status.jsonl"] = (
+                compact_statuses, len(compact_statuses), "jsonl"
+            )
+            topic_signals = _ai_topic_signals(corpus)
+            records["research/topic_signals.jsonl"] = (
+                topic_signals, len(topic_signals), "jsonl"
+            )
 
         for filename in artifact_names:
             items, record_count, format_name = records[filename]
@@ -208,6 +245,7 @@ def export_analysis(
             "generation_path": generation_path.as_posix(),
             "source_manifest": source_manifest_name,
             "page_count": len(facts),
+            "skipped_pages": tuple(skipped_pages),
             "analysis_status_counts": dict(sorted(Counter(
                 overall_analysis_status(structure, language, fact)
                 for structure, language, fact in zip(structures, languages, facts, strict=True)
@@ -249,7 +287,11 @@ def export_analysis(
             os.close(descriptor)
             alias_path = Path(alias_name)
             temporary_files[f"alias:{filename}"] = alias_path
-            shutil.copyfile(final_generation_dir / filename, alias_path)
+            alias_path.unlink()
+            try:
+                os.link(final_generation_dir / filename, alias_path)
+            except OSError:
+                shutil.copyfile(final_generation_dir / filename, alias_path)
             os.replace(alias_path, destination)
         os.replace(temporary_files["analysis.json"], directory / "analysis.json")
     finally:
@@ -264,6 +306,132 @@ def export_analysis(
             generations_dir.rmdir()
 
     return directory / "analysis.json"
+
+
+def _ai_markdown_names(research: Mapping[str, object]) -> tuple[str, ...]:
+    prefixes = ("research/pages/", "research/structured_pages/")
+    return tuple(sorted(name for name in research if name.startswith(prefixes)))
+
+
+def _ai_readme(research: Mapping[str, object], keyphrase_count: int) -> str:
+    overview = str(research.get("research/overview.md", ""))
+    overview = overview.split("\n## Evidence and statistics", maxsplit=1)[0].strip()
+    return f"""# AI-ready content research packet
+
+This packet is deterministic source evidence for creating an article brief or draft. It contains no generated recommendations. Keep each claim linked to its page ID and URL.
+
+{overview}
+
+## Included files
+
+- `research/competitors.jsonl`: page metadata, URL, language, and extraction status.
+- `research/pages/`: canonical extracted visible text; not raw HTML.
+- `research/structured_pages/`: headings and readable structural fragments.
+- `facts.jsonl` and `research/evidence/`: observed candidates and evidence with source references. Fact candidates are unverified.
+- `research/keyphrases.jsonl`: {keyphrase_count} linked phrase candidates, at most 20 per page. These are candidate phrases, not mandatory keywords.
+- `research/keyphrase_status.jsonl`: compact per-page keyphrase status without long unlinked phrase dumps.
+- `research/topic_signals.jsonl`: query relevance, the most relevant main-content sections, and distinctive terms.
+- `research/analysis_status.json`: coverage and operation limitations.
+- `statistics/overlaps.jsonl`: exact and fuzzy text-overlap observations.
+
+## Interpretation limits
+
+- Only extracted page text is included; it is not the original HTML.
+- Search-result locale and page language may differ. Do not treat prices, laws, or market claims from another country as local facts without verification.
+- Relevance and keyness are comparisons within this analyzed corpus, not Google rankings or web-wide truth.
+- The full corpus, raw keyness table, and all co-occurrence rows are intentionally omitted from this packet; use `full` mode when those raw records are needed.
+"""
+
+
+def _select_ai_keyphrases(
+    candidates: object,
+    query_coverage: Sequence[object],
+    per_page: int = 20,
+) -> list[Mapping[str, object]]:
+    query_languages = {
+        getattr(item, "language", None)
+        for item in query_coverage
+        if getattr(item, "language", None)
+    }
+    by_page: dict[str, list[Mapping[str, object]]] = defaultdict(list)
+    if not isinstance(candidates, list):
+        return []
+    for candidate in candidates:
+        if not isinstance(candidate, Mapping) or candidate.get("status") != "linked":
+            continue
+        page_id = candidate.get("page_id")
+        phrase = candidate.get("phrase")
+        if not isinstance(page_id, str) or not isinstance(phrase, str) or not phrase.strip():
+            continue
+        if query_languages and candidate.get("language") not in query_languages:
+            continue
+        by_page[page_id].append(candidate)
+
+    selected = []
+    for page_id in sorted(by_page):
+        seen_phrases = set()
+        ordered = sorted(
+            by_page[page_id],
+            key=lambda item: (
+                float(item.get("score", float("inf"))),
+                -int(item.get("occurrence_count", 0)),
+                str(item.get("phrase", "")).casefold(),
+                str(item.get("scope", "")),
+            ),
+        )
+        for candidate in ordered:
+            phrase_key = " ".join(str(candidate["phrase"]).split()).casefold()
+            if phrase_key in seen_phrases:
+                continue
+            seen_phrases.add(phrase_key)
+            selected.append(candidate)
+            if len(seen_phrases) >= per_page:
+                break
+    return selected
+
+
+def _ai_topic_signals(corpus: CorpusAnalysis) -> list[Mapping[str, object]]:
+    signals: list[Mapping[str, object]] = [
+        {"signal_type": "query_relevance", "page_id": item.page_id, "record": item}
+        for item in corpus.query_relevance
+    ]
+
+    best_sections = {}
+    for item in corpus.section_relevance:
+        if item.content_scope != "main":
+            continue
+        key = (item.page_id, item.query, item.section_id)
+        previous = best_sections.get(key)
+        if previous is None or item.bm25_score > previous.bm25_score:
+            best_sections[key] = item
+    sections_by_page = defaultdict(list)
+    for item in best_sections.values():
+        sections_by_page[(item.page_id, item.query)].append(item)
+    for (page_id, _), items in sorted(sections_by_page.items()):
+        for item in sorted(
+            items,
+            key=lambda row: (-row.bm25_score, row.heading_order or 0, row.section_id or ""),
+        )[:10]:
+            signals.append({"signal_type": "section_relevance", "page_id": page_id, "record": item})
+
+    keyness_by_page = defaultdict(list)
+    for item in corpus.keyness:
+        if (
+            item.direction == "overrepresented"
+            and item.term_frequency_in_document >= 2
+            and any(character.isalnum() for character in item.term)
+        ):
+            keyness_by_page[item.page_id].append(item)
+    for page_id in sorted(keyness_by_page):
+        items = sorted(
+            keyness_by_page[page_id],
+            key=lambda row: (-row.log_likelihood, -row.term_frequency_in_document, row.term),
+        )[:20]
+        signals.extend(
+            {"signal_type": "keyness", "page_id": page_id, "record": item}
+            for item in items
+        )
+    return signals
 
 
 def _validate_pages(
@@ -344,8 +512,7 @@ def _write_corpus_json(file, corpus: CorpusAnalysis, encoder: json.JSONEncoder) 
 
 
 def _write_json_value(file, value: object, encoder: json.JSONEncoder) -> None:
-    for chunk in encoder.iterencode(value):
-        file.write(chunk.encode("utf-8"))
+    file.write(encoder.encode(value).encode("utf-8"))
 
 
 def _json_default(value: Any) -> Any:

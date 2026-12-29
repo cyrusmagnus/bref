@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+import bref.analyze.cooccurrence_store as cooccurrence_store_module
 import bref.analyze.corpus as corpus_module
 from bref.analyze.corpus import _cooccurrences, _iter_pair_indices, analyze_corpus
 from bref.analyze.export import _write_json
@@ -29,6 +30,51 @@ def test_cooccurrence_pair_indices_are_generated_lazily_and_respect_window():
     pairs = _iter_pair_indices(1_000_000_000, 2)
 
     assert list(islice(pairs, 5)) == [(0, 1), (0, 2), (1, 2), (1, 3), (2, 3)]
+
+
+def test_analyze_corpus_can_skip_expensive_cooccurrences(monkeypatch):
+    structures, languages, facts = _records()
+
+    def fail_if_called(*args, **kwargs):
+        pytest.fail("co-occurrence analysis should be skipped")
+
+    monkeypatch.setattr(corpus_module, "_cooccurrences", fail_if_called)
+    result = analyze_corpus(
+        structures, languages, facts, include_cooccurrences=False
+    )
+
+    assert tuple(result.cooccurrences) == ()
+    assert dict(result.operation_statuses)["cooccurrences"] == "skipped"
+    assert result.analysis_status == "partial"
+
+
+def test_spill_reuses_serialized_context_and_unit_values(monkeypatch):
+    _, languages, _ = _records()
+    page = replace(
+        languages[0],
+        tokens=tuple(
+            TokenOccurrence(
+                0, index, term, term, index * 6, index * 6 + len(term),
+                sentence_order=0, block_order=0, section_id="section-1",
+                fragment_id="fragment-1", zone="main",
+            )
+            for index, term in enumerate(("hotel", "room", "hotel", "price"))
+        ),
+    )
+    calls = {3: 0, 5: 0}
+    dumps = cooccurrence_store_module.json.dumps
+
+    def counted(value, *args, **kwargs):
+        if isinstance(value, tuple) and len(value) in calls:
+            calls[len(value)] += 1
+        return dumps(value, *args, **kwargs)
+
+    monkeypatch.setattr(cooccurrence_store_module.json, "dumps", counted)
+    results = _cooccurrences((page,), spill_threshold=1)
+    try:
+        assert calls == {3: 1, 5: 4}
+    finally:
+        results.close()
 
 
 def test_spilled_cooccurrence_aggregation_matches_in_memory_results():
@@ -230,6 +276,19 @@ def test_composite_corpora_isolate_cluster_geo_language_scope_and_deduplicate_so
     assert corpus.registered_domain_count == 1
 
 
+def test_query_relevance_handles_successful_pages_without_tokens():
+    structures, languages, facts = _records()
+    empty_page = replace(
+        languages[0], tokens=(), token_count=0,
+        token_query_matches=(TokenQueryMatch(SOURCE, 0, 0, (), query_terms=("casino", "bonus")),),
+    )
+
+    result = analyze_corpus(structures[:1], (empty_page,), facts[:1], include_cooccurrences=False)
+
+    assert result.query_relevance[0].tf_idf_score == 0
+    assert result.query_relevance[0].bm25_score == 0
+
+
 def test_composite_query_scores_ignore_pages_from_another_cluster():
     structures, languages, facts = _records()
     source = replace(SOURCE, cluster_id="hotel", query="robot", geo="uz", language="ru")
@@ -390,8 +449,7 @@ def test_computes_lexical_corpus_metrics_and_query_relevance():
     assert hotel_room.log_likelihood >= 0
     assert hotel_room.dice == pytest.approx(2 / 3)
     assert hotel_room.scope == "adjacent_within_sentence_and_block"
-    assert len(hotel_room.occurrences) == 1
-    assert hotel_room.occurrences[0].left_token_id == "page-one:lexical-token:0"
+    assert hotel_room.occurrences == ()
     room_keyness = next(
         item for item in result.keyness if item.page_id == "page-one" and item.term == "room"
     )
@@ -402,6 +460,7 @@ def test_computes_lexical_corpus_metrics_and_query_relevance():
     assert room_keyness.document_per_thousand == pytest.approx(1000 / 3)
     assert room_keyness.reference_per_thousand == 0
     assert room_keyness.reference_corpus_id == "document_vs_remaining_language_corpus"
+    assert not any(item.page_id == "page-one" and item.term == "bed" for item in result.keyness)
     assert result.content_overlaps[0].shared_terms == ("hotel",)
     assert dict(result.operation_statuses)["lexical_statistics"] == "computed"
 
@@ -422,7 +481,7 @@ def test_cooccurrence_scopes_distinguish_sentence_and_block_windows():
     }
     block_pair = next(
         item for item in result.cooccurrences
-        if item.method == "paragraph" and (item.left_term, item.right_term) == ("hotel", "room")
+        if item.method == "adjacent" and (item.left_term, item.right_term) == ("hotel", "room")
     )
     assert ("hotel", "room") not in sentence_pairs
     assert block_pair.frequency == 1
@@ -431,7 +490,7 @@ def test_cooccurrence_scopes_distinguish_sentence_and_block_windows():
     assert block_pair.boundary_scope == "paragraph"
 
 
-def test_sentence_cooccurrence_is_unwindowed_but_token_window_is_bounded_and_pairs_canonical():
+def test_cooccurrence_uses_bounded_windows_and_canonical_pairs():
     structures, languages, facts = _records()
     terms = ["restaurant", *(f"filler{i}" for i in range(12)), "automation"]
     tokens = tuple(
@@ -442,20 +501,10 @@ def test_sentence_cooccurrence_is_unwindowed_but_token_window_is_bounded_and_pai
 
     result = analyze_corpus(structures[:1], (page,), facts[:1])
 
-    sentence_pair = next(
-        item for item in result.cooccurrences
-        if item.method == "sentence" and {item.left_term, item.right_term} == {"automation", "restaurant"}
-    )
-    assert sentence_pair.frequency == 1
-    assert sentence_pair.directional is False
-    assert sentence_pair.corpus_id is not None
     assert not any(
-        item.method == "token_window" and item.window_size == 10
-        and {item.left_term, item.right_term} == {"automation", "restaurant"}
+        {item.left_term, item.right_term} == {"automation", "restaurant"}
         for item in result.cooccurrences
     )
-    assert sentence_pair.left_term == "automation"
-    assert sentence_pair.right_term == "restaurant"
 
 
 def test_marks_aggregates_partial_when_page_extraction_errors_exist():

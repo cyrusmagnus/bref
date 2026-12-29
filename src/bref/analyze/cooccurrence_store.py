@@ -50,11 +50,13 @@ class SpilledCooccurrences(Sequence[Any]):
 class CooccurrenceStore:
     """Aggregate pair observations in bounded batches, spilling merged rows to SQLite."""
 
-    def __init__(self, spill_threshold: int = 2_000) -> None:
+    def __init__(self, spill_threshold: int = 100_000) -> None:
         if spill_threshold < 1:
             raise ValueError("spill_threshold must be positive.")
         self.spill_threshold = spill_threshold
         self.records: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._context_json: dict[tuple[Any, ...], str] = {}
+        self._unit_json: dict[tuple[Any, ...], str] = {}
         self._temporary_directory: tempfile.TemporaryDirectory[str] | None = None
         self._connection: sqlite3.Connection | None = None
 
@@ -168,14 +170,18 @@ class CooccurrenceStore:
             page_rows.extend((pair_key, page_id, count) for page_id, count in row["pages"].items())
             section_rows.extend((pair_key, value) for value in row["sections"])
             domain_rows.extend((pair_key, value) for value in row["domains"])
-            context_rows.extend(
-                (pair_key, json.dumps(value, ensure_ascii=False, separators=(",", ":")))
-                for value in row["contexts"]
-            )
-            unit_rows.extend(
-                (pair_key, json.dumps(value, ensure_ascii=False, separators=(",", ":")))
-                for value in row["units"]
-            )
+            for value in row["contexts"]:
+                serialized = self._context_json.get(value)
+                if serialized is None:
+                    serialized = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+                    self._context_json[value] = serialized
+                context_rows.append((pair_key, serialized))
+            for value in row["units"]:
+                serialized = self._unit_json.get(value)
+                if serialized is None:
+                    serialized = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+                    self._unit_json[value] = serialized
+                unit_rows.append((pair_key, serialized))
 
         assert self._connection is not None
         with self._connection:

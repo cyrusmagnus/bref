@@ -6,6 +6,9 @@ num_results: 30
 fetch:
   workers: 2
   attempts: 5
+analysis:
+  # ai publishes a curated packet; full publishes all artifacts (co-occurrences stay opt-in).
+  report_mode: ai
 clusters:
   - id: buying-guide
     queries:
